@@ -1,0 +1,17 @@
+.venv/
+esphome/.esphome/
+.esphome/
+esphome/secrets.yaml
+firmware-idf/build/
+firmware-idf/cmake-build-*/
+firmware-idf/managed_components/
+firmware-idf/sdkconfig
+firmware-idf/sdkconfig.old
+firmware-idf/idf.env
+firmware-idf/main/secrets.h
+firmware-idf/main/secrets.hpp
+.idea/
+.vscode/
+__pycache__/
+*.pyc
+.DS_Store

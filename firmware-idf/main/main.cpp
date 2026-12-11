@@ -1,0 +1,299 @@
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include <ArduinoJson.h>
+
+#include "board_pins.hpp"
+#include "ha_discovery.hpp"
+#include "mqtt_mini.hpp"
+#include "secrets.hpp"
+#include "sensors.hpp"
+#include "wifi_fast.hpp"
+
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_sleep.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+namespace {
+
+// Total active runtime (ms) of the previous wake cycle, persisted in RTC memory and reported on wake N+1.
+RTC_DATA_ATTR uint32_t s_last_run_ms = 0;
+RTC_DATA_ATTR bool     s_has_last_run = false;
+
+void led_set_disabled() {
+    gpio_set_level(board::kPinLed, 0);
+    gpio_config_t off{};
+    off.pin_bit_mask = (1ULL << board::kPinLed);
+    off.mode = GPIO_MODE_DISABLE;
+    off.pull_up_en = GPIO_PULLUP_DISABLE;
+    off.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    off.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&off);
+}
+
+void led_enable_output(int level) {
+    gpio_config_t cfg{};
+    cfg.pin_bit_mask = (1ULL << board::kPinLed);
+    cfg.mode = GPIO_MODE_OUTPUT;
+    cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&cfg);
+    gpio_set_level(board::kPinLed, level);
+}
+
+struct NodeIdentity {
+    std::string mac_suffix_lower; // e.g. "2de8f4"
+    std::string mac_suffix_upper; // e.g. "2DE8F4"
+    std::string node_id;          // e.g. "esp32c6_2de8f4" (client_id + HA unique_id prefix)
+    std::string state_topic;      // e.g. "esp32c6/2de8f4/state"
+};
+
+NodeIdentity read_node_identity() {
+    std::array<uint8_t, 6> mac{};
+    esp_read_mac(mac.data(), ESP_MAC_WIFI_STA);
+
+    constexpr std::string_view kHexLower = "0123456789abcdef";
+    constexpr std::string_view kHexUpper = "0123456789ABCDEF";
+
+    NodeIdentity id;
+    id.mac_suffix_lower.reserve(6);
+    id.mac_suffix_upper.reserve(6);
+    for (std::size_t i = 3; i < 6; ++i) {
+        id.mac_suffix_lower.push_back(kHexLower[(mac[i] >> 4) & 0x0F]);
+        id.mac_suffix_lower.push_back(kHexLower[mac[i] & 0x0F]);
+        id.mac_suffix_upper.push_back(kHexUpper[(mac[i] >> 4) & 0x0F]);
+        id.mac_suffix_upper.push_back(kHexUpper[mac[i] & 0x0F]);
+    }
+
+    id.node_id = std::string(cfg::kMqttTopicPrefix) + "_" + id.mac_suffix_lower;
+    id.state_topic = std::string(cfg::kMqttTopicPrefix) + "/" + id.mac_suffix_lower + "/state";
+    return id;
+}
+
+float round_to(float v, float factor) {
+    return std::round(v * factor) / factor;
+}
+
+void enter_deep_sleep(uint32_t sleep_sec) {
+    // Ensure no internal pull-ups/pull-downs are left enabled on externally pulled pins before sleep.
+    gpio_pullup_dis(board::kPinBtn);
+    gpio_pulldown_dis(board::kPinBtn);
+    gpio_pullup_dis(board::kPinHall);
+    gpio_pulldown_dis(board::kPinHall);
+    gpio_pullup_dis(board::kPinAccInt);
+    gpio_pulldown_dis(board::kPinAccInt);
+
+    esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sleep_sec) * 1'000'000ULL);
+    // EXT1 ANY_LOW is level-triggered: only arm BTN wakeup if the button is currently released,
+    // preventing a wake loop on long presses or a physically stuck button.
+    if (gpio_get_level(board::kPinBtn) != 0) {
+        esp_sleep_enable_ext1_wakeup_io(1ULL << board::kPinBtn, ESP_EXT1_WAKEUP_ANY_LOW);
+    }
+    esp_deep_sleep_start();
+}
+
+std::string build_telemetry_json(const sensors::Readings &r,
+                                 const wifi_fast::Stats &w,
+                                 uint32_t boot_count,
+                                 std::string_view wake_reason,
+                                 std::optional<uint32_t> last_run_ms) {
+    JsonDocument doc;
+    if (r.temp_c)  doc["temp"] = round_to(*r.temp_c, 100.0f);  else doc["temp"] = nullptr;
+    if (r.hum_pct) doc["hum"]  = round_to(*r.hum_pct, 100.0f); else doc["hum"]  = nullptr;
+    if (r.lux)     doc["lux"]  = round_to(*r.lux, 10.0f);      else doc["lux"]  = nullptr;
+
+    doc["vbat"]        = round_to(r.vbat_v, 1000.0f);
+    doc["hall"]        = r.hall_active;
+    doc["btn"]         = r.btn_pressed;
+    doc["rssi"]        = w.rssi;
+    doc["ch"]          = w.channel;
+    doc["boot"]        = boot_count;
+    doc["wake_reason"] = wake_reason;
+    if (last_run_ms) doc["wake_ms"] = *last_run_ms; else doc["wake_ms"] = nullptr;
+
+    std::string out;
+    out.reserve(224);
+    serializeJson(doc, out);
+    return out;
+}
+
+} // namespace
+
+extern "C" void app_main(void) {
+    const int64_t t_app_start = esp_timer_get_time();
+
+    std::string_view wake_reason = "cold";
+    bool woke_by_btn = false;
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+
+    if (cause == ESP_SLEEP_WAKEUP_EXT1) {
+        const uint64_t ext1_mask = esp_sleep_get_ext1_wakeup_status();
+        if ((ext1_mask & (1ULL << board::kPinBtn)) != 0) {
+            // Debounce / glitch filter at ~29 ms after wake: if BTN is already released, go back to sleep immediately.
+            gpio_config_t btn_cfg{};
+            btn_cfg.pin_bit_mask = (1ULL << board::kPinBtn);
+            btn_cfg.mode = GPIO_MODE_INPUT;
+            btn_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+            btn_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+            btn_cfg.intr_type = GPIO_INTR_DISABLE;
+            gpio_config(&btn_cfg);
+
+            if (gpio_get_level(board::kPinBtn) != 0) {
+                enter_deep_sleep(cfg::kSleepIntervalSec);
+            }
+            wake_reason = "btn";
+            woke_by_btn = true;
+            wifi_fast::reset_backoff();
+        } else {
+            wake_reason = "ext1";
+        }
+    } else if (cause == ESP_SLEEP_WAKEUP_TIMER) {
+        wake_reason = "timer";
+    } else if (cause == ESP_SLEEP_WAKEUP_ULP) {
+        wake_reason = "lp_core";
+    }
+
+    const uint32_t boot_count = wifi_fast::next_boot_count();
+    const bool is_cold_boot = (boot_count == 1);
+    if (is_cold_boot) {
+        s_has_last_run = false;
+        s_last_run_ms = 0;
+
+        // Immediate triple blink on cold boot to confirm power-on before Wi-Fi starts.
+        led_enable_output(0);
+        for (int i = 0; i < 3; ++i) {
+            gpio_set_level(board::kPinLed, 1);
+            vTaskDelay(pdMS_TO_TICKS(60));
+            gpio_set_level(board::kPinLed, 0);
+            if (i < 2) {
+                vTaskDelay(pdMS_TO_TICKS(80));
+            }
+        }
+        led_set_disabled();
+    }
+    const std::optional<uint32_t> prev_run_ms = s_has_last_run ? std::optional<uint32_t>{s_last_run_ms}
+                                                               : std::nullopt;
+
+    sensors::Readings readings{};
+    wifi_fast::Stats wstats{};
+    esp_err_t wifi_err = ESP_FAIL;
+
+    {
+        // RAII: trigger SHT4x + VEML7700 + battery divider in parallel with Wi-Fi;
+        // guarantees VEML7700 shutdown and ADC_EN High-Z on scope exit.
+        sensors::SensorSession sensor_session(is_cold_boot);
+
+        wifi_err = wifi_fast::connect(cfg::kWifiSsid, cfg::kWifiPassword,
+                                      cfg::kMqttEnabled ? cfg::kMqttBrokerIp : std::string_view{},
+                                      wstats);
+
+        sensor_session.collect(readings);
+    }
+
+    if (woke_by_btn) {
+        readings.btn_pressed = true;
+    }
+
+    int64_t tx_ms = 0;
+    bool tx_ok = false;
+    if (wifi_err == ESP_OK && cfg::kMqttEnabled) {
+        const int64_t t_tx0 = esp_timer_get_time();
+        const NodeIdentity id = read_node_identity();
+        const std::string payload = build_telemetry_json(readings, wstats, boot_count,
+                                                         wake_reason, prev_run_ms);
+
+        const mqtt_mini::BrokerConfig broker{
+            cfg::kMqttBrokerIp,
+            cfg::kMqttBrokerPort,
+            id.node_id,
+            cfg::kMqttUser,
+            cfg::kMqttPass,
+        };
+
+        {
+            mqtt_mini::Session mqtt(broker);
+            if (mqtt.connected()) {
+                if (!wifi_fast::is_discovery_sent()) {
+                    if (ha_discovery::publish_all(mqtt, id.node_id, id.mac_suffix_upper, id.state_topic)) {
+                        wifi_fast::mark_discovery_sent();
+                    }
+                }
+                tx_ok = (mqtt.publish(id.state_topic, payload,
+                                      mqtt_mini::Qos::AtLeastOnce, true) == ESP_OK);
+            }
+        }
+        tx_ms = (esp_timer_get_time() - t_tx0) / 1000;
+
+        if (tx_ok) {
+            wifi_fast::cache_arp(cfg::kMqttBrokerIp);
+        }
+    }
+
+    const bool cycle_ok = (wifi_err == ESP_OK) && (!cfg::kMqttEnabled || tx_ok);
+    const uint32_t fails = wifi_fast::record_cycle_result(cycle_ok, wstats.used_cached_ip);
+    const uint32_t sleep_sec = wifi_fast::compute_backoff_sleep_sec(cfg::kSleepIntervalSec, fails);
+
+    // Flash LED on TX success: stays lit during wifi_fast::stop() (~10-15 ms) -> ~0 ms extra CPU time.
+    int64_t t_led_on = 0;
+    if (cycle_ok) {
+        led_enable_output(1);
+        t_led_on = esp_timer_get_time();
+    }
+
+    wifi_fast::stop();
+
+    const int64_t app_total_ms = (esp_timer_get_time() - t_app_start) / 1000;
+    std::printf("[BOOT #%lu | %s | wake=%.*s | ip_cache=%d arp_cache=%d lease=%lds] "
+                "T=%.2fC RH=%.1f%% Lux=%.1f Vbat=%.3fV Hall=%d | "
+                "wifi=%lldms(%s,rssi=%d,ch=%u) tx=%lldms(%s) prev_run=%lums app_total=%lldms",
+                static_cast<unsigned long>(boot_count),
+                wstats.is_warm_boot ? "WARM" : "COLD",
+                static_cast<int>(wake_reason.size()), wake_reason.data(),
+                wstats.used_cached_ip ? 1 : 0,
+                wstats.used_cached_arp ? 1 : 0,
+                static_cast<long>(wstats.lease_rem_s),
+                readings.temp_c.value_or(-99.9f),
+                readings.hum_pct.value_or(-1.0f),
+                readings.lux.value_or(-1.0f),
+                readings.vbat_v,
+                readings.hall_active ? 1 : 0,
+                static_cast<long long>(wstats.connect_ms),
+                (wifi_err == ESP_OK) ? "OK" : "FAIL",
+                wstats.rssi,
+                static_cast<unsigned>(wstats.channel),
+                static_cast<long long>(tx_ms),
+                cfg::kMqttEnabled ? (tx_ok ? "OK" : "FAIL") : "OFF",
+                static_cast<unsigned long>(prev_run_ms.value_or(0)),
+                static_cast<long long>(app_total_ms));
+    if (fails > 0) {
+        std::printf(" | BACKOFF fails=%lu sleep=%lus\n",
+                    static_cast<unsigned long>(fails),
+                    static_cast<unsigned long>(sleep_sec));
+    } else {
+        std::printf("\n");
+    }
+
+    std::fflush(stdout);
+
+    if (cycle_ok) {
+        const int64_t led_elapsed_ms = (esp_timer_get_time() - t_led_on) / 1000;
+        if (led_elapsed_ms < 10) {
+            vTaskDelay(pdMS_TO_TICKS(10 - led_elapsed_ms));
+        }
+        led_set_disabled();
+    }
+
+    // Record exact full active runtime (incl. MQTT TX, Wi-Fi stop, LED, UART flush) for wake N+1.
+    s_last_run_ms = static_cast<uint32_t>((esp_timer_get_time() - t_app_start) / 1000);
+    s_has_last_run = true;
+
+    enter_deep_sleep(sleep_sec);
+}

@@ -1,0 +1,143 @@
+esphome:
+  name: esp32-c6-ulp-bringup
+  friendly_name: ESP32-C6 ULP Bring-up
+  includes:
+    - c6_adc.h
+
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+# Log su UART0 -> GPIO16 (TX) / GPIO17 (RX) -> connettore J2
+logger:
+  level: DEBUG
+  hardware_uart: UART0
+  baud_rate: 115200
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:
+
+ota:
+  - platform: esphome
+
+# Bus I2C -> GPIO6 (SDA) / GPIO7 (SCL), pull-up 4.7k
+# Attesi allo scan: 0x44 (SHT4x), 0x10 (VEML7700), 0x19 (LIS2DW12TR)
+i2c:
+  sda: GPIO6
+  scl: GPIO7
+  scan: true
+  frequency: 100kHz
+
+# U1: SHT4x temperatura e umidità (indirizzo default 0x44)
+sensor:
+  - platform: sht4x
+    address: 0x44
+    precision: High
+    update_interval: 5s
+    temperature:
+      name: "Temperature"
+      on_value:
+        then:
+          - logger.log:
+              level: INFO
+              format: "SHT4x Temperature: %.2f °C"
+              args: ['x']
+    humidity:
+      name: "Humidity"
+      on_value:
+        then:
+          - logger.log:
+              level: INFO
+              format: "SHT4x Humidity: %.2f %%"
+              args: ['x']
+
+  # U2: VEML7700-TT luce ambientale (indirizzo 0x10)
+  - platform: veml7700
+    address: 0x10
+    update_interval: 5s
+    ambient_light:
+      name: "Ambient Light"
+      on_value:
+        then:
+          - logger.log:
+              level: INFO
+              format: "VEML7700 Lux: %.1f lx"
+              args: ['x']
+
+  # Lettura tensione batteria via partitore R3/R4 (10k/10k -> x2) + C3 (100nF)
+  # Usa direttamente esp_adc/adc_oneshot.h di ESP-IDF 5.3 su GPIO2 (ADC1_CH2)
+  - platform: template
+    id: battery_voltage
+    name: "Battery Voltage"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    update_interval: never
+    lambda: |-
+      return read_c6_battery_voltage();
+    on_value:
+      then:
+        - logger.log:
+            level: INFO
+            format: "Battery Voltage: %.3f V"
+            args: ['x']
+
+# U3: SM353LT sensore magnetoresistivo/Hall su GPIO1 (push-pull, attivo LOW)
+binary_sensor:
+  - platform: gpio
+    name: "Hall Sensor"
+    pin:
+      number: GPIO1
+      inverted: true
+      mode:
+        input: true
+    on_state:
+      then:
+        - logger.log:
+            level: INFO
+            format: "HALL (SM353LT): %s"
+            args: ['x ? "MAGNETE RILEVATO" : "NESSUN MAGNETE"']
+
+# LED1 (NCD0805R1) su GPIO4, attivo HIGH
+output:
+  - platform: gpio
+    id: led_output
+    pin:
+      number: GPIO4
+      inverted: false
+
+  # ADC_EN su GPIO3: open-drain attivo LOW (turn_on = LOW a GND, turn_off = High-Z)
+  - platform: gpio
+    id: adc_en
+    pin:
+      number: GPIO3
+      inverted: true
+      mode:
+        output: true
+        open_drain: true
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          static bool led_on = false;
+          led_on = !led_on;
+          if (led_on) {
+            id(led_output).turn_on();
+          } else {
+            id(led_output).turn_off();
+          }
+
+  - interval: 5s
+    then:
+      - output.turn_on: adc_en
+      - delay: 10ms
+      - component.update: battery_voltage
+      - output.turn_off: adc_en
