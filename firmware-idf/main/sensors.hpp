@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include "driver/i2c_master.h"
+#include "node_config.hpp"
 
 namespace sensors {
 
@@ -43,6 +44,10 @@ private:
     i2c_master_dev_handle_t sht4x_{nullptr};
     i2c_master_dev_handle_t veml_{nullptr};
     int64_t trigger_time_us_{0};
+    float vbat_v_{0.0f};
 };
+
+// Convert battery voltage to 0..100% using piecewise-linear discharge curve for 2xAA chemistry.
+uint8_t battery_voltage_to_pct(float vbat_v, node_config::BatteryType type);
 
 } // namespace sensors

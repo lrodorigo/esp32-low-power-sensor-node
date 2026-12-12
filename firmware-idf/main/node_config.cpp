@@ -1,5 +1,8 @@
 #include "node_config.hpp"
 
+#include <cstddef>
+#include <cstring>
+
 #include "esp_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -12,8 +15,12 @@ constexpr const char *kTag          = "node_cfg";
 constexpr const char *kNvsNamespace = "node_cfg";
 constexpr const char *kNvsBlobKeyV1 = "cfg_v1";
 constexpr const char *kNvsBlobKey   = "cfg_v2";
-constexpr uint32_t    kRtcMagic     = 0xC6CF6002UL;
+constexpr const char *kNvsBatKey    = "bat_type";
+constexpr uint32_t    kRtcMagic     = 0xC6CF6003UL;
 constexpr uint32_t    kVersion      = 2U;
+
+// Exact v2 blob layout (without trailing extension fields) for seamless OTA NVS compatibility.
+constexpr std::size_t kV2BlobSize = offsetof(Config, battery_type);
 
 struct ConfigV1 {
     uint32_t version;
@@ -41,6 +48,7 @@ RTC_DATA_ATTR RtcConfigBox s_rtc{};
 void init_defaults(Config &cfg) {
     cfg = Config{};
     cfg.version      = kVersion;
+    cfg.battery_type = BatteryType::Lithium;
     copy_str(cfg.mqtt_ip, "192.168.1.10");
     copy_str(cfg.topic_prefix, "esp32c6");
 }
@@ -88,9 +96,10 @@ const Config &load() {
     ScopedNvsHandle nvs(kNvsNamespace, NVS_READONLY);
     if (nvs.ok()) {
         Config tmp{};
+        init_defaults(tmp);
         std::size_t sz = sizeof(tmp);
         if (nvs_get_blob(nvs.get(), kNvsBlobKey, &tmp, &sz) == ESP_OK &&
-            sz == sizeof(tmp) && tmp.version == kVersion) {
+            (sz == kV2BlobSize || sz == sizeof(tmp)) && tmp.version == kVersion) {
             s_rtc.cfg = tmp;
         } else {
             // Migrate legacy v1 config so existing Wi-Fi/MQTT credentials are preserved.
@@ -112,6 +121,11 @@ const Config &load() {
                 s_rtc.cfg.sleep_sec    = old.sleep_sec;
                 s_rtc.cfg.led_blink    = old.led_blink;
             }
+        }
+
+        uint8_t bat = static_cast<uint8_t>(BatteryType::Lithium);
+        if (nvs_get_u8(nvs.get(), kNvsBatKey, &bat) == ESP_OK && bat <= 1) {
+            s_rtc.cfg.battery_type = static_cast<BatteryType>(bat);
         }
     }
 
@@ -135,7 +149,10 @@ esp_err_t save(const Config &cfg) {
         return ESP_FAIL;
     }
 
-    esp_err_t err = nvs_set_blob(nvs.get(), kNvsBlobKey, &copy, sizeof(copy));
+    esp_err_t err = nvs_set_blob(nvs.get(), kNvsBlobKey, &copy, kV2BlobSize);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs.get(), kNvsBatKey, static_cast<uint8_t>(copy.battery_type));
+    }
     if (err == ESP_OK) {
         err = nvs_commit(nvs.get());
     }

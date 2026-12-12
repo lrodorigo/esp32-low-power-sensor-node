@@ -169,6 +169,7 @@ std::string check_pending_ota_url(mqtt_mini::Session &mqtt, const NodeIdentity &
 }
 
 std::string build_telemetry_json(const sensors::Readings &r,
+                                 uint8_t bat_pct,
                                  const wifi_fast::Stats &w,
                                  uint32_t boot_count,
                                  std::string_view wake_reason,
@@ -180,6 +181,7 @@ std::string build_telemetry_json(const sensors::Readings &r,
     if (r.lux)     doc["lux"]  = round_to(*r.lux, 10.0f);      else doc["lux"]  = nullptr;
 
     doc["vbat"]        = round_to(r.vbat_v, 1000.0f);
+    doc["bat_pct"]     = bat_pct;
     doc["hall"]        = r.hall_active;
     doc["btn"]         = r.btn_pressed;
     doc["rssi"]        = w.rssi;
@@ -274,9 +276,10 @@ extern "C" void app_main(void) {
     esp_err_t wifi_err = ESP_FAIL;
 
     {
-        // RAII: trigger SHT4x + VEML7700 + battery divider in parallel with Wi-Fi;
+        // RAII: sample unloaded battery BEFORE Wi-Fi, trigger enabled I2C sensors in parallel with Wi-Fi;
         // guarantees VEML7700 shutdown and ADC_EN High-Z on scope exit.
-        sensors::SensorSession sensor_session(is_cold_boot);
+        const sensors::EnabledSensors enabled{cfg.enable_temp_hum, cfg.enable_lux, cfg.enable_door};
+        sensors::SensorSession sensor_session(is_cold_boot, enabled);
 
         wifi_err = wifi_fast::connect(cfg.wifi_ssid, cfg.wifi_pass,
                                       cfg.mqtt_enabled ? std::string_view(cfg.mqtt_ip) : std::string_view{},
@@ -289,6 +292,8 @@ extern "C" void app_main(void) {
         readings.btn_pressed = true;
     }
 
+    const uint8_t bat_pct = sensors::battery_voltage_to_pct(readings.vbat_v, cfg.battery_type);
+
     int64_t tx_ms = 0;
     bool tx_ok = false;
     std::string pending_ota_url;
@@ -297,7 +302,7 @@ extern "C" void app_main(void) {
     if (wifi_err == ESP_OK && cfg.mqtt_enabled) {
         const int64_t t_tx0 = esp_timer_get_time();
         const NodeIdentity id = read_node_identity(cfg.topic_prefix);
-        const std::string payload = build_telemetry_json(readings, wstats, boot_count,
+        const std::string payload = build_telemetry_json(readings, bat_pct, wstats, boot_count,
                                                          wake_reason, prev_fail, prev_run_ms);
 
         const mqtt_mini::BrokerConfig broker{
@@ -367,7 +372,7 @@ extern "C" void app_main(void) {
 
     const int64_t app_total_ms = (esp_timer_get_time() - t_app_start) / 1000;
     std::printf("[BOOT #%lu | %s | v%.*s | wake=%.*s | ip_cache=%d arp_cache=%d lease=%lds] "
-                "T=%.2fC RH=%.1f%% Lux=%.1f Vbat=%.3fV Hall=%d | "
+                "T=%.2fC RH=%.1f%% Lux=%.1f Vbat=%.3fV(%u%%) Hall=%d | "
                 "wifi=%lldms(%s,rssi=%d,ch=%u) tx=%lldms(%s) prev_run=%lums app_total=%lldms",
                 static_cast<unsigned long>(boot_count),
                 wstats.is_warm_boot ? "WARM" : "COLD",
@@ -380,6 +385,7 @@ extern "C" void app_main(void) {
                 readings.hum_pct.value_or(-1.0f),
                 readings.lux.value_or(-1.0f),
                 readings.vbat_v,
+                static_cast<unsigned>(bat_pct),
                 readings.hall_active ? 1 : 0,
                 static_cast<long long>(wstats.connect_ms),
                 (wifi_err == ESP_OK) ? "OK" : "FAIL",

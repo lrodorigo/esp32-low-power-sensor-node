@@ -6,6 +6,11 @@
 
 namespace node_config {
 
+enum class BatteryType : uint8_t {
+    Lithium  = 0, // 2xAA Li-FeS2 (e.g. Energizer Ultimate Lithium)
+    Alkaline = 1, // 2xAA Alkaline
+};
+
 struct Config {
     uint32_t version{2};
     bool configured{false};
@@ -27,6 +32,9 @@ struct Config {
     bool enable_temp_hum{true};
     bool enable_lux{true};
     bool enable_door{true};
+
+    // Stored in a separate NVS key so OTA upgrades preserve existing cfg_v2 credentials.
+    BatteryType battery_type{BatteryType::Lithium};
 };
 
 // Load configuration: returns RTC-cached copy on warm wake (0 ms, no NVS access),

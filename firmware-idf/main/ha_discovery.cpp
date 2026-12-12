@@ -18,10 +18,11 @@ struct SensorSpec {
     std::string_view entity_cat; // empty for primary sensors, "diagnostic" for RSSI/wake
 };
 
-constexpr std::array<SensorSpec, 7> kSensors{{
+constexpr std::array<SensorSpec, 8> kSensors{{
     {"temp",        "Temperature",     "temperature",     "°C",  "{{ value_json.temp }}",        ""},
     {"hum",         "Humidity",        "humidity",        "%",   "{{ value_json.hum }}",         ""},
     {"lux",         "Illuminance",     "illuminance",     "lx",  "{{ value_json.lux }}",         ""},
+    {"bat_pct",     "Battery",         "battery",         "%",   "{{ value_json.bat_pct }}",     ""},
     {"vbat",        "Battery Voltage", "voltage",         "V",   "{{ value_json.vbat }}",        "diagnostic"},
     {"rssi",        "Wi-Fi RSSI",      "signal_strength", "dBm", "{{ value_json.rssi }}",        "diagnostic"},
     {"wake_ms",     "Last Wake Time",  "duration",        "ms",  "{{ value_json.wake_ms }}",     "diagnostic"},

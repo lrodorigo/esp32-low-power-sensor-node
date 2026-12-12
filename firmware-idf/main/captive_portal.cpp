@@ -103,6 +103,11 @@ button.sec{background:#374151;margin-top:6px;padding:8px;font-size:.85rem}
 <div class="card">
   <div class="ctitle">Nodo</div>
   <label>Friendly Name (Home Assistant)</label><input id="fname" maxlength="40" placeholder="e.g. Living Room">
+  <label>Battery Chemistry (2xAA)</label>
+  <select id="bat_type">
+    <option value="0">2xAA Lithium (Li-FeS2)</option>
+    <option value="1">2xAA Alkaline</option>
+  </select>
   <label>Wake Interval (seconds)</label><input id="sleep_s" type="number" value="30" min="5" max="86400">
   <div class="row" style="margin-top:8px"><input id="led" type="checkbox" checked><label for="led">LED blink on TX</label></div>
 </div>
@@ -119,6 +124,7 @@ async function loadCfg(){
   document.getElementById('mqtt_user').value=c.mqtt_user||'';
   document.getElementById('prefix').value=c.topic_prefix||'esp32c6';
   document.getElementById('fname').value=c.friendly_name||'';
+  document.getElementById('bat_type').value=String(c.battery_type||0);
   document.getElementById('sleep_s').value=c.sleep_sec||30;
   document.getElementById('led').checked=!!c.led_blink;
   document.getElementById('en_door').checked=c.enable_door!==false;
@@ -153,6 +159,7 @@ async function save(){
     mqtt_pass:document.getElementById('mqtt_pass').value,
     topic_prefix:document.getElementById('prefix').value.trim()||'esp32c6',
     friendly_name:document.getElementById('fname').value.trim(),
+    battery_type:parseInt(document.getElementById('bat_type').value,10)||0,
     sleep_sec:parseInt(document.getElementById('sleep_s').value,10)||30,
     led_blink:document.getElementById('led').checked,
     enable_door:document.getElementById('en_door').checked,
@@ -237,6 +244,7 @@ esp_err_t handle_get_config(httpd_req_t *req) {
     doc["mqtt_user"]     = c.mqtt_user;
     doc["topic_prefix"]  = c.topic_prefix;
     doc["friendly_name"]   = c.friendly_name;
+    doc["battery_type"]    = static_cast<uint8_t>(c.battery_type);
     doc["sleep_sec"]       = c.sleep_sec;
     doc["led_blink"]       = c.led_blink;
     doc["enable_temp_hum"] = c.enable_temp_hum;
@@ -335,6 +343,8 @@ esp_err_t handle_save(httpd_req_t *req) {
     }
     node_config::copy_str(cfg.topic_prefix, doc["topic_prefix"] | "esp32c6");
     node_config::copy_str(cfg.friendly_name, doc["friendly_name"] | "");
+    const uint8_t bat   = doc["battery_type"] | 0U;
+    cfg.battery_type    = (bat == 1U) ? node_config::BatteryType::Alkaline : node_config::BatteryType::Lithium;
     cfg.sleep_sec       = doc["sleep_sec"] | 30U;
     cfg.led_blink       = doc["led_blink"] | true;
     cfg.enable_temp_hum = doc["enable_temp_hum"] | true;
