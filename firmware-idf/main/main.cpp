@@ -56,14 +56,14 @@ void led_enable_output(int level) {
     gpio_set_level(board::kPinLed, level);
 }
 
-void configure_btn_input() {
-    gpio_config_t btn_cfg{};
-    btn_cfg.pin_bit_mask = (1ULL << board::kPinBtn);
-    btn_cfg.mode = GPIO_MODE_INPUT;
-    btn_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
-    btn_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    btn_cfg.intr_type = GPIO_INTR_DISABLE;
-    gpio_config(&btn_cfg);
+void configure_wakeup_inputs() {
+    gpio_config_t in_cfg{};
+    in_cfg.pin_bit_mask = (1ULL << board::kPinBtn) | (1ULL << board::kPinHall);
+    in_cfg.mode = GPIO_MODE_INPUT;
+    in_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+    in_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    in_cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&in_cfg);
 }
 
 struct NodeIdentity {
@@ -105,20 +105,24 @@ float round_to(float v, float factor) {
 }
 
 void enter_deep_sleep(uint32_t sleep_sec) {
-    // Ensure no internal pull-ups/pull-downs are left enabled on externally pulled pins before sleep.
-    gpio_pullup_dis(board::kPinBtn);
-    gpio_pulldown_dis(board::kPinBtn);
-    gpio_pullup_dis(board::kPinHall);
-    gpio_pulldown_dis(board::kPinHall);
+    // Ensure wakeup pins are configured as inputs with zero internal pulls before reading levels.
+    configure_wakeup_inputs();
     gpio_pullup_dis(board::kPinAccInt);
     gpio_pulldown_dis(board::kPinAccInt);
 
     esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sleep_sec) * 1'000'000ULL);
-    // EXT1 ANY_LOW is level-triggered: only arm BTN wakeup if the button is currently released,
-    // preventing a wake loop on long presses or a physically stuck button.
+
+    // EXT1 is level-triggered: arm BTN on LOW only if currently released (prevents stuck-button loop).
     if (gpio_get_level(board::kPinBtn) != 0) {
         esp_sleep_enable_ext1_wakeup_io(1ULL << board::kPinBtn, ESP_EXT1_WAKEUP_ANY_LOW);
     }
+
+    // Arm HALL (GPIO1) on the opposite level of its current state so both open and close wake immediately.
+    const bool hall_is_low = (gpio_get_level(board::kPinHall) == 0);
+    esp_sleep_enable_ext1_wakeup_io(
+        1ULL << board::kPinHall,
+        hall_is_low ? ESP_EXT1_WAKEUP_ANY_HIGH : ESP_EXT1_WAKEUP_ANY_LOW);
+
     esp_deep_sleep_start();
 }
 
@@ -208,7 +212,7 @@ extern "C" void app_main(void) {
     if (cause == ESP_SLEEP_WAKEUP_EXT1) {
         const uint64_t ext1_mask = esp_sleep_get_ext1_wakeup_status();
         if ((ext1_mask & (1ULL << board::kPinBtn)) != 0) {
-            configure_btn_input();
+            configure_wakeup_inputs();
             // Debounce / glitch filter at ~29 ms after wake: if BTN is already released, sleep immediately.
             if (gpio_get_level(board::kPinBtn) != 0) {
                 enter_deep_sleep(cfg.configured ? cfg.sleep_sec : kUnconfiguredSleepSec);
@@ -220,6 +224,8 @@ extern "C" void app_main(void) {
                 woke_by_btn = true;
                 wifi_fast::reset_backoff();
             }
+        } else if ((ext1_mask & (1ULL << board::kPinHall)) != 0) {
+            wake_reason = "hall";
         } else {
             wake_reason = "ext1";
         }
@@ -229,7 +235,7 @@ extern "C" void app_main(void) {
         wake_reason = "lp_core";
     } else {
         // Cold boot: allow holding BTN during power-on/reset to force pairing mode.
-        configure_btn_input();
+        configure_wakeup_inputs();
         if (gpio_get_level(board::kPinBtn) == 0 && check_btn_long_press()) {
             enter_portal = true;
         }
@@ -239,7 +245,6 @@ extern "C" void app_main(void) {
         const NodeIdentity id = read_node_identity(cfg.topic_prefix);
         captive_portal::run(id.mac_suffix_upper, kPortalTimeoutSec);
         // If portal timed out without saving, return to deep sleep to protect battery.
-        configure_btn_input();
         enter_deep_sleep(cfg.configured ? cfg.sleep_sec : kUnconfiguredSleepSec);
     }
 
