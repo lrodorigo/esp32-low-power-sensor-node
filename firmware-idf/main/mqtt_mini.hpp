@@ -1,7 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 #include "esp_err.h"
 
 namespace mqtt_mini {
@@ -20,7 +23,8 @@ struct BrokerConfig {
 };
 
 // RAII MQTT 3.1.1 session over a single raw lwIP TCP socket (no TLS, TCP_NODELAY).
-// Connects on construction, supports multiple publishes, sends DISCONNECT and closes on destruction.
+// Connects on construction, supports multiple publishes and retained topic reads,
+// and sends DISCONNECT + closes socket on destruction.
 class Session {
 public:
     explicit Session(const BrokerConfig &broker);
@@ -36,9 +40,16 @@ public:
                       Qos qos = Qos::AtLeastOnce,
                       bool retain = false);
 
+    // Subscribe (QoS 0) to topic and return any immediately delivered retained payload.
+    // Returns std::nullopt if no retained message arrives within wait_ms after SUBACK.
+    std::optional<std::string> check_retained(std::string_view topic, int wait_ms = 20);
+
 private:
     bool send_all(const uint8_t *buf, std::size_t len) const;
     bool recv_exact(uint8_t *buf, std::size_t len) const;
+    bool wait_readable(int timeout_ms) const;
+    bool read_varint(std::size_t &out_len) const;
+    bool read_packet(uint8_t &hdr, std::vector<uint8_t> &body, int timeout_ms) const;
 
     int fd_{-1};
     bool connected_{false};

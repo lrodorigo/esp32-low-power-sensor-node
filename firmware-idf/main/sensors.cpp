@@ -43,9 +43,13 @@ constexpr uint8_t sht4x_crc8(const uint8_t *data, std::size_t len) {
 
 } // namespace
 
-SensorSession::SensorSession(bool is_cold_boot) {
+SensorSession::SensorSession(bool is_cold_boot, EnabledSensors enabled)
+    : enabled_(enabled) {
     gpio_config_t in_cfg{};
-    in_cfg.pin_bit_mask = (1ULL << board::kPinHall) | (1ULL << board::kPinBtn);
+    in_cfg.pin_bit_mask = (1ULL << board::kPinBtn);
+    if (enabled_.door) {
+        in_cfg.pin_bit_mask |= (1ULL << board::kPinHall);
+    }
     in_cfg.mode = GPIO_MODE_INPUT;
     in_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
     in_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
@@ -61,6 +65,12 @@ SensorSession::SensorSession(bool is_cold_boot) {
     en_cfg.intr_type = GPIO_INTR_DISABLE;
     gpio_config(&en_cfg);
     gpio_set_level(board::kPinAdcEn, 0);
+
+    const bool need_i2c = enabled_.temp_hum || enabled_.lux || is_cold_boot;
+    if (!need_i2c) {
+        trigger_time_us_ = esp_timer_get_time();
+        return;
+    }
 
     i2c_master_bus_config_t bus_cfg{};
     bus_cfg.i2c_port = I2C_NUM_0;
@@ -81,18 +91,25 @@ SensorSession::SensorSession(bool is_cold_boot) {
     dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
     dev_cfg.scl_speed_hz = board::kI2cFreqHz;
 
-    dev_cfg.device_address = board::kAddrSht4x;
-    ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_, &dev_cfg, &sht4x_));
-
-    dev_cfg.device_address = board::kAddrVeml7700;
-    ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_, &dev_cfg, &veml_));
-
-    // Trigger SHT4x + VEML7700 so conversions run in parallel with Wi-Fi association.
-    if (i2c_master_transmit(sht4x_, &kSht4xCmdHighPrec, 1, 50) != ESP_OK) {
-        ESP_LOGW(kTag, "SHT4x trigger failed");
+    if (enabled_.temp_hum) {
+        dev_cfg.device_address = board::kAddrSht4x;
+        ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_, &dev_cfg, &sht4x_));
+        if (i2c_master_transmit(sht4x_, &kSht4xCmdHighPrec, 1, 50) != ESP_OK) {
+            ESP_LOGW(kTag, "SHT4x trigger failed");
+        }
     }
-    if (!veml_write_reg(kVemlRegConf, kVemlConfOn2x50ms)) {
-        ESP_LOGW(kTag, "VEML7700 start failed");
+
+    if (enabled_.lux || is_cold_boot) {
+        dev_cfg.device_address = board::kAddrVeml7700;
+        ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_, &dev_cfg, &veml_));
+        if (enabled_.lux) {
+            if (!veml_write_reg(kVemlRegConf, kVemlConfOn2x50ms)) {
+                ESP_LOGW(kTag, "VEML7700 start failed");
+            }
+        } else {
+            // Cold boot with lux disabled: ensure VEML7700 is explicitly in shutdown (~0.5 uA).
+            veml_write_reg(kVemlRegConf, kVemlConfShutdown);
+        }
     }
 
     // On cold boot: verify LIS2DW12TR WHO_AM_I and put it in power-down (~50 nA).
@@ -194,7 +211,7 @@ float SensorSession::sample_battery_v() const {
 }
 
 void SensorSession::collect(Readings &out) {
-    out.hall_active = (gpio_get_level(board::kPinHall) == 0);
+    out.hall_active = enabled_.door ? (gpio_get_level(board::kPinHall) == 0) : false;
     out.btn_pressed = (gpio_get_level(board::kPinBtn) == 0);
 
     // Ensure at least 10 ms have elapsed for both SHT4x and C3 (normally 0 ms wait after Wi-Fi).
@@ -206,18 +223,22 @@ void SensorSession::collect(Readings &out) {
     out.vbat_v = sample_battery_v();
     if (!bus_) return;
 
-    std::array<uint8_t, 6> rx{};
-    if (i2c_master_receive(sht4x_, rx.data(), rx.size(), 50) == ESP_OK) {
-        if (sht4x_crc8(&rx[0], 2) == rx[2] && sht4x_crc8(&rx[3], 2) == rx[5]) {
-            const uint16_t raw_t  = (static_cast<uint16_t>(rx[0]) << 8) | rx[1];
-            const uint16_t raw_rh = (static_cast<uint16_t>(rx[3]) << 8) | rx[4];
-            out.temp_c  = -45.0f + 175.0f * static_cast<float>(raw_t) / 65535.0f;
-            out.hum_pct = std::clamp(-6.0f + 125.0f * static_cast<float>(raw_rh) / 65535.0f, 0.0f, 100.0f);
+    if (sht4x_) {
+        std::array<uint8_t, 6> rx{};
+        if (i2c_master_receive(sht4x_, rx.data(), rx.size(), 50) == ESP_OK) {
+            if (sht4x_crc8(&rx[0], 2) == rx[2] && sht4x_crc8(&rx[3], 2) == rx[5]) {
+                const uint16_t raw_t  = (static_cast<uint16_t>(rx[0]) << 8) | rx[1];
+                const uint16_t raw_rh = (static_cast<uint16_t>(rx[3]) << 8) | rx[4];
+                out.temp_c  = -45.0f + 175.0f * static_cast<float>(raw_t) / 65535.0f;
+                out.hum_pct = std::clamp(-6.0f + 125.0f * static_cast<float>(raw_rh) / 65535.0f, 0.0f, 100.0f);
+            }
         }
     }
 
-    if (auto als_raw = veml_read_reg(kVemlRegAls); als_raw.has_value()) {
-        out.lux = static_cast<float>(*als_raw) * kVemlLuxPerCount;
+    if (enabled_.lux && veml_) {
+        if (auto als_raw = veml_read_reg(kVemlRegAls); als_raw.has_value()) {
+            out.lux = static_cast<float>(*als_raw) * kVemlLuxPerCount;
+        }
     }
 }
 

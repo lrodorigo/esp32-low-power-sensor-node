@@ -6,6 +6,13 @@
 
 namespace wifi_fast {
 
+enum class FailReason : uint8_t {
+    None = 0,
+    WifiTimeout,
+    WifiLowRssi,
+    MqttError,
+};
+
 struct Stats {
     bool is_warm_boot{false};
     bool used_cached_ip{false};
@@ -15,6 +22,7 @@ struct Stats {
     int64_t lease_rem_s{0};
     int8_t rssi{0};
     uint8_t channel{0};
+    FailReason fail_reason{FailReason::None};
 };
 
 // Increment and return the boot counter persisted in RTC_DATA_ATTR.
@@ -31,13 +39,18 @@ void cache_arp(std::string_view target_ip);
 // Invalidate cached IP/ARP so next wake renews via DHCP.
 void invalidate_ip_cache();
 
+// Clear entire RTC Wi-Fi/network/discovery cache (e.g. after provisioning save).
+void reset_all_cache();
+
 // Home Assistant MQTT discovery state persisted in RTC memory.
 bool is_discovery_sent();
 void mark_discovery_sent();
+void clear_discovery_sent();
 
 // Outage backoff state (covers both Wi-Fi and MQTT broker failures).
 void reset_backoff();
-uint32_t record_cycle_result(bool ok, bool used_cached_ip);
+uint32_t record_cycle_result(bool ok, bool used_cached_ip, FailReason reason);
+std::string_view consume_last_fail_reason();
 uint32_t compute_backoff_sleep_sec(uint32_t base_sec, uint32_t consecutive_fails);
 
 // Cleanly disconnect and stop Wi-Fi before deep sleep.

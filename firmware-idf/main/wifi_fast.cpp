@@ -27,7 +27,7 @@ namespace wifi_fast {
 namespace {
 
 constexpr const char *kTag = "wifi_fast";
-constexpr uint32_t kRtcCacheMagic         = 0xC6FA5703UL;
+constexpr uint32_t kRtcCacheMagic         = 0xC6FA5704UL;
 constexpr uint32_t kFallbackLeaseRenewSec = 3600U;
 constexpr uint32_t kFastConnectTimeoutMs  = 700U;
 constexpr uint32_t kFallbackTimeoutMs     = 3500U;
@@ -44,6 +44,7 @@ struct RtcCache {
     uint32_t boot_count;
     uint32_t consecutive_fails;
     bool discovery_sent;
+    FailReason last_fail_reason;
 
     bool has_ap;
     MacAddr bssid;
@@ -70,6 +71,7 @@ EventGroupHandle_t s_ev = nullptr;
 esp_netif_t *s_sta_netif = nullptr;
 int s_disconnect_count = 0;
 bool s_using_cached_ip = false;
+bool s_suppress_events = false;
 
 void ensure_rtc_init() {
     if (s_rtc.magic != kRtcCacheMagic) {
@@ -162,6 +164,7 @@ bool lookup_arp_mac(uint32_t ip_be, MacAddr &mac_out) {
 }
 
 void wifi_event_handler(void *, esp_event_base_t base, int32_t id, void *data) {
+    if (s_suppress_events) return;
     if (base == WIFI_EVENT) {
         if (id == WIFI_EVENT_STA_START) {
             esp_wifi_connect();
@@ -274,10 +277,11 @@ esp_err_t connect(std::string_view ssid, std::string_view password,
     EventBits_t got = xEventGroupWaitBits(s_ev, kBitGotIp | kBitStaFail, pdFALSE, pdFALSE,
                                           pdMS_TO_TICKS(timeout_ms));
 
-    // Fallback: re-scan for strongest AP while preserving valid IP/lease/ARP cache on the same LAN.
+    // Fallback: stop Wi-Fi synchronously to drain any stale DISCONNECTED events before full scan.
     if (!(got & kBitGotIp) && use_cached_ap) {
         s_rtc.has_ap = false;
-        esp_wifi_disconnect();
+        s_suppress_events = true;
+        esp_wifi_stop();
 
         wifi_cfg.sta.bssid_set = false;
         wifi_cfg.sta.channel = 0;
@@ -287,13 +291,15 @@ esp_err_t connect(std::string_view ssid, std::string_view password,
 
         xEventGroupClearBits(s_ev, kBitStaConnected | kBitGotIp | kBitStaFail);
         s_disconnect_count = 0;
-        esp_wifi_connect();
+        s_suppress_events = false;
+        ESP_ERROR_CHECK(esp_wifi_start());
 
         got = xEventGroupWaitBits(s_ev, kBitGotIp | kBitStaFail, pdFALSE, pdFALSE,
                                   pdMS_TO_TICKS(kFallbackTimeoutMs));
     }
 
     if (!(got & kBitGotIp)) {
+        stats.fail_reason = FailReason::WifiTimeout;
         stats.connect_ms = (esp_timer_get_time() - t0) / 1000;
         return ESP_FAIL;
     }
@@ -304,6 +310,7 @@ esp_err_t connect(std::string_view ssid, std::string_view password,
             // Link degraded below threshold after association; abort cleanly rather than burning retries.
             stats.rssi = ap_info.rssi;
             stats.channel = ap_info.primary;
+            stats.fail_reason = FailReason::WifiLowRssi;
             stats.connect_ms = (esp_timer_get_time() - t0) / 1000;
             return ESP_FAIL;
         }
@@ -354,6 +361,10 @@ void invalidate_ip_cache() {
     s_rtc.has_peer_mac = false;
 }
 
+void reset_all_cache() {
+    std::memset(&s_rtc, 0, sizeof(s_rtc));
+}
+
 bool is_discovery_sent() {
     ensure_rtc_init();
     return s_rtc.discovery_sent;
@@ -364,24 +375,42 @@ void mark_discovery_sent() {
     s_rtc.discovery_sent = true;
 }
 
+void clear_discovery_sent() {
+    ensure_rtc_init();
+    s_rtc.discovery_sent = false;
+}
+
 void reset_backoff() {
     ensure_rtc_init();
     s_rtc.consecutive_fails = 0;
 }
 
-uint32_t record_cycle_result(bool ok, bool used_cached_ip) {
+uint32_t record_cycle_result(bool ok, bool used_cached_ip, FailReason reason) {
     ensure_rtc_init();
     if (ok) {
         s_rtc.consecutive_fails = 0;
         return 0;
     }
     ++s_rtc.consecutive_fails;
+    s_rtc.last_fail_reason = reason;
     // Only invalidate IP/ARP cache after 2 consecutive failures so a transient broker restart
     // doesn't trigger an unnecessary DHCP cycle.
     if (used_cached_ip && s_rtc.consecutive_fails >= 2) {
         invalidate_ip_cache();
     }
     return s_rtc.consecutive_fails;
+}
+
+std::string_view consume_last_fail_reason() {
+    ensure_rtc_init();
+    const FailReason r = s_rtc.last_fail_reason;
+    s_rtc.last_fail_reason = FailReason::None;
+    switch (r) {
+        case FailReason::WifiTimeout: return "wifi";
+        case FailReason::WifiLowRssi: return "rssi";
+        case FailReason::MqttError:   return "mqtt";
+        default:                      return "none";
+    }
 }
 
 uint32_t compute_backoff_sleep_sec(uint32_t base_sec, uint32_t consecutive_fails) {

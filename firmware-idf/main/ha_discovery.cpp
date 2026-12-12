@@ -28,15 +28,24 @@ constexpr std::array<SensorSpec, 7> kSensors{{
     {"wake_reason", "Wake Reason",     "",                "",    "{{ value_json.wake_reason }}", "diagnostic"},
 }};
 
-void fill_device_info(JsonObject dev, std::string_view node_id, std::string_view mac_suffix_upper) {
+void fill_device_info(JsonObject dev,
+                      std::string_view node_id,
+                      std::string_view mac_suffix_upper,
+                      std::string_view friendly_name,
+                      std::string_view fw_version) {
     JsonArray ids = dev["ids"].to<JsonArray>();
     ids.add(node_id);
 
-    std::string dev_name("ESP32-C6 ULP ");
-    dev_name += mac_suffix_upper;
-    dev["name"] = dev_name;
-    dev["mdl"]  = "ESP32-C6-WROOM-1 ULP";
-    dev["mf"]   = "Custom";
+    if (!friendly_name.empty()) {
+        dev["name"] = friendly_name;
+    } else {
+        std::string dev_name("ESP32-C6 ULP ");
+        dev_name += mac_suffix_upper;
+        dev["name"] = dev_name;
+    }
+    dev["mdl"] = "ESP32-C6-WROOM-1 ULP";
+    dev["mf"]  = "Custom";
+    dev["sw"]  = fw_version;
 }
 
 bool publish_config(mqtt_mini::Session &mqtt,
@@ -55,7 +64,7 @@ bool publish_config(mqtt_mini::Session &mqtt,
     topic += "/config";
 
     std::string payload;
-    payload.reserve(384);
+    payload.reserve(448);
     serializeJson(doc, payload);
 
     return mqtt.publish(topic, payload, mqtt_mini::Qos::AtLeastOnce, true) == ESP_OK;
@@ -66,35 +75,57 @@ bool publish_config(mqtt_mini::Session &mqtt,
 bool publish_all(mqtt_mini::Session &mqtt,
                  std::string_view node_id,
                  std::string_view mac_suffix_upper,
-                 std::string_view state_topic) {
+                 std::string_view friendly_name,
+                 std::string_view fw_version,
+                 std::string_view state_topic,
+                 std::string_view ota_cmd_topic,
+                 std::string_view latest_fw_topic) {
     bool all_ok = true;
 
     for (const auto &s : kSensors) {
         JsonDocument doc;
-        doc["name"]     = s.name;
-        doc["uniq_id"]  = std::string(node_id) + "_" + std::string(s.key);
-        doc["stat_t"]   = state_topic;
-        doc["val_tpl"]  = s.val_tpl;
+        doc["name"]    = s.name;
+        doc["uniq_id"] = std::string(node_id) + "_" + std::string(s.key);
+        doc["stat_t"]  = state_topic;
+        doc["val_tpl"] = s.val_tpl;
         if (!s.unit.empty())       doc["stat_cla"] = "measurement";
         if (!s.dev_class.empty())  doc["dev_cla"] = s.dev_class;
         if (!s.unit.empty())       doc["unit_of_meas"] = s.unit;
         if (!s.entity_cat.empty()) doc["ent_cat"] = s.entity_cat;
-        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper);
+        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
 
         all_ok &= publish_config(mqtt, "sensor", node_id, s.key, doc);
     }
 
-    // Binary sensor: SM353LT Hall magnetic sensor
+    // Binary sensor: SM353LT Hall magnetic sensor (HA device_class "door": OFF = closed/magnet, ON = open/no magnet)
     {
         JsonDocument doc;
         doc["name"]    = "Hall Sensor";
         doc["uniq_id"] = std::string(node_id) + "_hall";
         doc["stat_t"]  = state_topic;
-        doc["val_tpl"] = "{{ 'ON' if value_json.hall else 'OFF' }}";
+        doc["val_tpl"] = "{{ 'OFF' if value_json.hall else 'ON' }}";
         doc["dev_cla"] = "door";
-        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper);
+        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
 
         all_ok &= publish_config(mqtt, "binary_sensor", node_id, "hall", doc);
+    }
+
+    // Native HA Update entity: clicking "Install" publishes retained "install" to ota_cmd_topic.
+    {
+        JsonDocument doc;
+        doc["name"]      = "Firmware";
+        doc["uniq_id"]   = std::string(node_id) + "_fw";
+        doc["stat_t"]    = state_topic;
+        doc["val_tpl"]   = "{{ value_json.fw }}";
+        doc["l_ver_t"]   = latest_fw_topic;
+        doc["l_ver_tpl"] = "{{ value_json.version }}";
+        doc["cmd_t"]     = ota_cmd_topic;
+        doc["pl_inst"]   = "install";
+        doc["ret"]       = true;
+        doc["ent_cat"]   = "config";
+        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+
+        all_ok &= publish_config(mqtt, "update", node_id, "firmware", doc);
     }
 
     return all_ok;

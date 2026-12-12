@@ -6,6 +6,12 @@
 
 namespace sensors {
 
+struct EnabledSensors {
+    bool temp_hum{true};
+    bool lux{true};
+    bool door{true};
+};
+
 struct Readings {
     std::optional<float> temp_c;
     std::optional<float> hum_pct;
@@ -15,11 +21,11 @@ struct Readings {
     bool btn_pressed{false};
 };
 
-// RAII session: triggers SHT4x + VEML7700 + battery divider (ADC_EN) in parallel with Wi-Fi,
+// RAII session: triggers enabled sensors + battery divider (ADC_EN) in parallel with Wi-Fi,
 // and guarantees VEML7700 shutdown (ALS_SD = 1), ADC_EN High-Z, and I2C teardown on destruction.
 class SensorSession {
 public:
-    explicit SensorSession(bool is_cold_boot);
+    explicit SensorSession(bool is_cold_boot, EnabledSensors enabled = {});
     ~SensorSession();
 
     SensorSession(const SensorSession &) = delete;
@@ -32,6 +38,7 @@ private:
     std::optional<uint16_t> veml_read_reg(uint8_t reg) const;
     float sample_battery_v() const;
 
+    EnabledSensors enabled_{};
     i2c_master_bus_handle_t bus_{nullptr};
     i2c_master_dev_handle_t sht4x_{nullptr};
     i2c_master_dev_handle_t veml_{nullptr};

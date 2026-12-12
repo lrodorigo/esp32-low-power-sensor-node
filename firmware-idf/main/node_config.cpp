@@ -1,0 +1,162 @@
+#include "node_config.hpp"
+
+#include "esp_log.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+
+namespace node_config {
+
+namespace {
+
+constexpr const char *kTag          = "node_cfg";
+constexpr const char *kNvsNamespace = "node_cfg";
+constexpr const char *kNvsBlobKeyV1 = "cfg_v1";
+constexpr const char *kNvsBlobKey   = "cfg_v2";
+constexpr uint32_t    kRtcMagic     = 0xC6CF6002UL;
+constexpr uint32_t    kVersion      = 2U;
+
+struct ConfigV1 {
+    uint32_t version;
+    bool configured;
+    char wifi_ssid[33];
+    char wifi_pass[65];
+    bool mqtt_enabled;
+    char mqtt_ip[40];
+    uint16_t mqtt_port;
+    char mqtt_user[33];
+    char mqtt_pass[65];
+    char topic_prefix[33];
+    char friendly_name[41];
+    uint32_t sleep_sec;
+    bool led_blink;
+};
+
+struct RtcConfigBox {
+    uint32_t magic;
+    Config cfg;
+};
+
+RTC_DATA_ATTR RtcConfigBox s_rtc{};
+
+void init_defaults(Config &cfg) {
+    cfg = Config{};
+    cfg.version      = kVersion;
+    copy_str(cfg.mqtt_ip, "192.168.1.10");
+    copy_str(cfg.topic_prefix, "esp32c6");
+}
+
+void ensure_nvs_ready() {
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+}
+
+class ScopedNvsHandle {
+public:
+    ScopedNvsHandle(const char *ns, nvs_open_mode_t mode) {
+        err_ = nvs_open(ns, mode, &handle_);
+    }
+    ~ScopedNvsHandle() {
+        if (err_ == ESP_OK) nvs_close(handle_);
+    }
+
+    ScopedNvsHandle(const ScopedNvsHandle &) = delete;
+    ScopedNvsHandle &operator=(const ScopedNvsHandle &) = delete;
+
+    [[nodiscard]] bool ok() const noexcept { return err_ == ESP_OK; }
+    [[nodiscard]] nvs_handle_t get() const noexcept { return handle_; }
+
+private:
+    nvs_handle_t handle_{0};
+    esp_err_t err_{ESP_FAIL};
+};
+
+} // namespace
+
+const Config &load() {
+    // Warm wake fast path: already in RTC memory, zero flash/NVS access.
+    if (s_rtc.magic == kRtcMagic) {
+        return s_rtc.cfg;
+    }
+
+    init_defaults(s_rtc.cfg);
+    ensure_nvs_ready();
+
+    ScopedNvsHandle nvs(kNvsNamespace, NVS_READONLY);
+    if (nvs.ok()) {
+        Config tmp{};
+        std::size_t sz = sizeof(tmp);
+        if (nvs_get_blob(nvs.get(), kNvsBlobKey, &tmp, &sz) == ESP_OK &&
+            sz == sizeof(tmp) && tmp.version == kVersion) {
+            s_rtc.cfg = tmp;
+        } else {
+            // Migrate legacy v1 config so existing Wi-Fi/MQTT credentials are preserved.
+            ConfigV1 old{};
+            std::size_t old_sz = sizeof(old);
+            if (nvs_get_blob(nvs.get(), kNvsBlobKeyV1, &old, &old_sz) == ESP_OK &&
+                old_sz == sizeof(old) && old.version == 1U) {
+                s_rtc.cfg.version      = kVersion;
+                s_rtc.cfg.configured   = old.configured;
+                copy_str(s_rtc.cfg.wifi_ssid, old.wifi_ssid);
+                copy_str(s_rtc.cfg.wifi_pass, old.wifi_pass);
+                s_rtc.cfg.mqtt_enabled = old.mqtt_enabled;
+                copy_str(s_rtc.cfg.mqtt_ip, old.mqtt_ip);
+                s_rtc.cfg.mqtt_port    = old.mqtt_port;
+                copy_str(s_rtc.cfg.mqtt_user, old.mqtt_user);
+                copy_str(s_rtc.cfg.mqtt_pass, old.mqtt_pass);
+                copy_str(s_rtc.cfg.topic_prefix, old.topic_prefix);
+                copy_str(s_rtc.cfg.friendly_name, old.friendly_name);
+                s_rtc.cfg.sleep_sec    = old.sleep_sec;
+                s_rtc.cfg.led_blink    = old.led_blink;
+            }
+        }
+    }
+
+    s_rtc.magic = kRtcMagic;
+    return s_rtc.cfg;
+}
+
+esp_err_t save(const Config &cfg) {
+    ensure_nvs_ready();
+
+    Config copy = cfg;
+    copy.version = kVersion;
+    copy.configured = (copy.wifi_ssid[0] != '\0');
+    if (copy.mqtt_port == 0) copy.mqtt_port = 1883;
+    if (copy.sleep_sec < 5) copy.sleep_sec = 5;
+    if (copy.topic_prefix[0] == '\0') copy_str(copy.topic_prefix, "esp32c6");
+
+    ScopedNvsHandle nvs(kNvsNamespace, NVS_READWRITE);
+    if (!nvs.ok()) {
+        ESP_LOGE(kTag, "Failed to open NVS namespace for write");
+        return ESP_FAIL;
+    }
+
+    esp_err_t err = nvs_set_blob(nvs.get(), kNvsBlobKey, &copy, sizeof(copy));
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs.get());
+    }
+    if (err == ESP_OK) {
+        s_rtc.cfg = copy;
+        s_rtc.magic = kRtcMagic;
+    }
+    return err;
+}
+
+esp_err_t clear() {
+    ensure_nvs_ready();
+
+    ScopedNvsHandle nvs(kNvsNamespace, NVS_READWRITE);
+    if (nvs.ok()) {
+        nvs_erase_all(nvs.get());
+        nvs_commit(nvs.get());
+    }
+    init_defaults(s_rtc.cfg);
+    s_rtc.magic = 0;
+    return ESP_OK;
+}
+
+} // namespace node_config

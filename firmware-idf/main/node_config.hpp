@@ -1,0 +1,50 @@
+#pragma once
+
+#include <cstdint>
+#include <string_view>
+#include "esp_err.h"
+
+namespace node_config {
+
+struct Config {
+    uint32_t version{2};
+    bool configured{false};
+
+    char wifi_ssid[33]{};
+    char wifi_pass[65]{};
+
+    bool mqtt_enabled{true};
+    char mqtt_ip[40]{};
+    uint16_t mqtt_port{1883};
+    char mqtt_user[33]{};
+    char mqtt_pass[65]{};
+    char topic_prefix[33]{};
+
+    char friendly_name[41]{};
+    uint32_t sleep_sec{30};
+    bool led_blink{true};
+
+    bool enable_temp_hum{true};
+    bool enable_lux{true};
+    bool enable_door{true};
+};
+
+// Load configuration: returns RTC-cached copy on warm wake (0 ms, no NVS access),
+// or reads from NVS once on cold boot.
+const Config &load();
+
+// Persist configuration to NVS and update RTC cache.
+esp_err_t save(const Config &cfg);
+
+// Erase saved configuration from NVS and invalidate RTC cache.
+esp_err_t clear();
+
+// Helper to safely copy a string_view into a null-terminated fixed char array.
+template <std::size_t N>
+void copy_str(char (&dst)[N], std::string_view src) {
+    const std::size_t len = (src.size() < N - 1) ? src.size() : (N - 1);
+    for (std::size_t i = 0; i < len; ++i) dst[i] = src[i];
+    dst[len] = '\0';
+}
+
+} // namespace node_config

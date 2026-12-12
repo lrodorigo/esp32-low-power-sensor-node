@@ -6,7 +6,6 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <string>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -70,6 +69,16 @@ bool connect_with_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
 
     ::fcntl(fd, F_SETFL, flags); // Restore blocking mode for bounded recv/send
     return ok;
+}
+
+std::string extract_publish_payload(uint8_t hdr, const std::vector<uint8_t> &body) {
+    if (body.size() < 2) return {};
+    const uint16_t topic_len = (static_cast<uint16_t>(body[0]) << 8) | body[1];
+    std::size_t offset = 2 + topic_len;
+    const uint8_t qos = (hdr >> 1) & 0x03;
+    if (qos > 0) offset += 2; // Skip Packet ID for QoS 1/2
+    if (offset > body.size()) return {};
+    return std::string(reinterpret_cast<const char *>(body.data() + offset), body.size() - offset);
 }
 
 } // namespace
@@ -158,6 +167,37 @@ bool Session::recv_exact(uint8_t *buf, std::size_t len) const {
     return true;
 }
 
+bool Session::wait_readable(int timeout_ms) const {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd_, &rfds);
+    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    return ::select(fd_ + 1, &rfds, nullptr, nullptr, &tv) > 0;
+}
+
+bool Session::read_varint(std::size_t &out_len) const {
+    out_len = 0;
+    std::size_t mult = 1;
+    for (int i = 0; i < 4; ++i) {
+        uint8_t b = 0;
+        if (!recv_exact(&b, 1)) return false;
+        out_len += static_cast<std::size_t>(b & 0x7F) * mult;
+        if ((b & 0x80) == 0) return true;
+        mult *= 128;
+    }
+    return false;
+}
+
+bool Session::read_packet(uint8_t &hdr, std::vector<uint8_t> &body, int timeout_ms) const {
+    if (!wait_readable(timeout_ms)) return false;
+    if (!recv_exact(&hdr, 1)) return false;
+    std::size_t rem_len = 0;
+    if (!read_varint(rem_len) || rem_len > 1024) return false;
+    body.resize(rem_len);
+    if (rem_len > 0 && !recv_exact(body.data(), rem_len)) return false;
+    return true;
+}
+
 esp_err_t Session::publish(std::string_view topic,
                            std::string_view payload,
                            Qos qos,
@@ -191,6 +231,46 @@ esp_err_t Session::publish(std::string_view topic,
     }
 
     return ESP_OK;
+}
+
+std::optional<std::string> Session::check_retained(std::string_view topic, int wait_ms) {
+    if (!connected_) return std::nullopt;
+
+    const uint16_t pkt_id = next_pkt_id_++;
+    if (next_pkt_id_ == 0) next_pkt_id_ = 1;
+
+    const std::size_t rem_len = 2 + 2 + topic.size() + 1;
+    std::vector<uint8_t> sub;
+    sub.reserve(rem_len + 5);
+    sub.push_back(0x82); // SUBSCRIBE (QoS 1 fixed header)
+    push_varint(sub, rem_len);
+    push_u16_be(sub, pkt_id);
+    push_mqtt_str(sub, topic);
+    sub.push_back(0x00); // Requested QoS 0
+
+    if (!send_all(sub.data(), sub.size())) return std::nullopt;
+
+    bool got_suback = false;
+    std::optional<std::string> payload;
+    std::vector<uint8_t> body;
+
+    // Broker sends SUBACK and immediately follows with retained PUBLISH (if any).
+    for (int i = 0; i < 3; ++i) {
+        uint8_t hdr = 0;
+        const int timeout = got_suback ? wait_ms : kIoTimeoutMs;
+        if (!read_packet(hdr, body, timeout)) break;
+
+        const uint8_t type = hdr & 0xF0;
+        if (type == 0x90) {
+            got_suback = true;
+            if (payload.has_value()) break;
+        } else if (type == 0x30) {
+            payload = extract_publish_payload(hdr, body);
+            if (got_suback) break;
+        }
+    }
+
+    return payload;
 }
 
 } // namespace mqtt_mini
