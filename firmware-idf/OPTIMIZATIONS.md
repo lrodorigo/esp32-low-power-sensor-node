@@ -1,12 +1,11 @@
 # Low-Power & Fast-Wake Optimizations (`firmware-idf`)
 
-Measured on `ESP32-C6-WROOM-1` powered directly from 2×AA batteries:
-- **Deep sleep standby current (full PCB)**: **`10 µA`** (ESP32-C6 + SHT4x + VEML7700 shutdown + LIS2DW12 power-down + SM353LT + divider High-Z)
+Measured on `ESP32-C6-WROOM-1` powered directly from 2×AA batteries (verified with Nordic **PPK2**):
+- **Deep sleep standby current (full PCB, PPK2)**: **`11 µA`** (`0.950 C/day`)
+- **Single warm wake charge (PPK2)**: **`~10 mC` (`2.78 µAh`)** per full cycle (deep sleep → SHT4x + VEML7700 + ADC + Wi-Fi + MQTT QoS 1 `PUBACK` + LED blink → deep sleep)
 - **Cold boot**: `~2.6–8.5 s` (full 13-channel scan + PMK derivation + DHCP)
-- **Warm wake (deep sleep → MQTT QoS 1 PUBACK + LED blink → deep sleep)**: **`74–81 ms` app** (`~105 ms` total incl. bootloader)
-  - `wifi=57–62 ms` (`rssi=-35..-47`, `ch=11`), `tx=9–11 ms` (`QoS 1 PUBACK`)
-  - At 40 wakes/day (`~105 ms` @ ~100 mA avg), Wi-Fi costs **~4.9 µA average**
-  - Combined average with LP-Core sampling (~0.2 µA): **~15.1 µA** (~10+ years shelf-life limited on 2×AA Li-FeS₂)
+- **Warm wake duration**: **`74–81 ms` app** (`~105 ms` total incl. bootloader; `wifi=57–62 ms`, `tx=9–11 ms`)
+- **40 wakes/day (PPK2 real numbers)**: `0.400 C/day` Wi-Fi (`4.63 µA` avg) + `0.950 C/day` sleep (`11 µA`) + `~0.017 C/day` LP-Core = **`1.37 C/day` (`~15.8 µA` avg)** → **~20+ years theoretical** (10+ years shelf-life limited on 2×AA Li-FeS₂)
 
 ---
 
