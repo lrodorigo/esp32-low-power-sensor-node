@@ -80,6 +80,7 @@ bool publish_all(mqtt_mini::Session &mqtt,
                  std::string_view fw_version,
                  std::string_view state_topic,
                  std::string_view ota_cmd_topic,
+                 std::string_view shock_ths_cmd_topic,
                  std::string_view latest_fw_topic) {
     bool all_ok = true;
 
@@ -109,6 +110,40 @@ bool publish_all(mqtt_mini::Session &mqtt,
         fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
 
         all_ok &= publish_config(mqtt, "binary_sensor", node_id, "hall", doc);
+    }
+
+    // Binary sensor: LIS2DW12TR shock/vibration detector (auto-resets to OFF in HA after 5 s).
+    {
+        JsonDocument doc;
+        doc["name"]    = "Shock";
+        doc["uniq_id"] = std::string(node_id) + "_shock";
+        doc["stat_t"]  = state_topic;
+        doc["val_tpl"] = "{{ 'ON' if value_json.shock else 'OFF' }}";
+        doc["dev_cla"] = "vibration";
+        doc["off_dly"] = 5;
+        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+
+        all_ok &= publish_config(mqtt, "binary_sensor", node_id, "shock", doc);
+    }
+
+    // Native HA Number entity: LIS2DW12TR shock threshold (mg), retained under cmd/shock_ths.
+    {
+        JsonDocument doc;
+        doc["name"]         = "Shock Threshold";
+        doc["uniq_id"]      = std::string(node_id) + "_shock_ths";
+        doc["stat_t"]       = state_topic;
+        doc["val_tpl"]      = "{{ value_json.shock_ths }}";
+        doc["cmd_t"]        = shock_ths_cmd_topic;
+        doc["min"]          = 100;
+        doc["max"]          = 3900;
+        doc["step"]         = 10;
+        doc["unit_of_meas"] = "mg";
+        doc["mode"]         = "box";
+        doc["ret"]          = true;
+        doc["ent_cat"]      = "config";
+        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+
+        all_ok &= publish_config(mqtt, "number", node_id, "shock_ths", doc);
     }
 
     // Native HA Update entity: clicking "Install" publishes retained "install" to ota_cmd_topic.

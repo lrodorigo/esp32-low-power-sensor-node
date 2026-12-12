@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -58,7 +60,7 @@ void led_enable_output(int level) {
 
 void configure_wakeup_inputs() {
     gpio_config_t in_cfg{};
-    in_cfg.pin_bit_mask = (1ULL << board::kPinBtn) | (1ULL << board::kPinHall);
+    in_cfg.pin_bit_mask = (1ULL << board::kPinBtn) | (1ULL << board::kPinHall) | (1ULL << board::kPinAccInt);
     in_cfg.mode = GPIO_MODE_INPUT;
     in_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
     in_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
@@ -67,12 +69,14 @@ void configure_wakeup_inputs() {
 }
 
 struct NodeIdentity {
-    std::string mac_suffix_lower; // e.g. "2de8f4"
-    std::string mac_suffix_upper; // e.g. "2DE8F4"
-    std::string node_id;          // e.g. "esp32c6_2de8f4" (client_id + HA unique_id prefix)
-    std::string state_topic;      // e.g. "esp32c6/2de8f4/state"
-    std::string ota_cmd_topic;    // e.g. "esp32c6/2de8f4/ota"
-    std::string latest_fw_topic;  // e.g. "esp32c6/firmware/latest"
+    std::string mac_suffix_lower;    // e.g. "2de8f4"
+    std::string mac_suffix_upper;    // e.g. "2DE8F4"
+    std::string node_id;             // e.g. "esp32c6_2de8f4" (client_id + HA unique_id prefix)
+    std::string state_topic;         // e.g. "esp32c6/2de8f4/state"
+    std::string cmd_wildcard;        // e.g. "esp32c6/2de8f4/cmd/#"
+    std::string ota_cmd_topic;       // e.g. "esp32c6/2de8f4/cmd/ota"
+    std::string shock_ths_cmd_topic; // e.g. "esp32c6/2de8f4/cmd/shock_ths"
+    std::string latest_fw_topic;     // e.g. "esp32c6/firmware/latest"
 };
 
 NodeIdentity read_node_identity(std::string_view topic_prefix) {
@@ -93,10 +97,13 @@ NodeIdentity read_node_identity(std::string_view topic_prefix) {
     }
 
     const std::string_view prefix = topic_prefix.empty() ? std::string_view("esp32c6") : topic_prefix;
-    id.node_id         = std::string(prefix) + "_" + id.mac_suffix_lower;
-    id.state_topic     = std::string(prefix) + "/" + id.mac_suffix_lower + "/state";
-    id.ota_cmd_topic   = std::string(prefix) + "/" + id.mac_suffix_lower + "/ota";
-    id.latest_fw_topic = std::string(prefix) + "/firmware/latest";
+    const std::string base = std::string(prefix) + "/" + id.mac_suffix_lower;
+    id.node_id             = std::string(prefix) + "_" + id.mac_suffix_lower;
+    id.state_topic         = base + "/state";
+    id.cmd_wildcard        = base + "/cmd/#";
+    id.ota_cmd_topic       = base + "/cmd/ota";
+    id.shock_ths_cmd_topic = base + "/cmd/shock_ths";
+    id.latest_fw_topic     = std::string(prefix) + "/firmware/latest";
     return id;
 }
 
@@ -104,11 +111,9 @@ float round_to(float v, float factor) {
     return std::round(v * factor) / factor;
 }
 
-void enter_deep_sleep(uint32_t sleep_sec) {
+void enter_deep_sleep(uint32_t sleep_sec, bool enable_door, bool enable_shock) {
     // Ensure wakeup pins are configured as inputs with zero internal pulls before reading levels.
     configure_wakeup_inputs();
-    gpio_pullup_dis(board::kPinAccInt);
-    gpio_pulldown_dis(board::kPinAccInt);
 
     esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sleep_sec) * 1'000'000ULL);
 
@@ -118,10 +123,21 @@ void enter_deep_sleep(uint32_t sleep_sec) {
     }
 
     // Arm HALL (GPIO1) on the opposite level of its current state so both open and close wake immediately.
-    const bool hall_is_low = (gpio_get_level(board::kPinHall) == 0);
-    esp_sleep_enable_ext1_wakeup_io(
-        1ULL << board::kPinHall,
-        hall_is_low ? ESP_EXT1_WAKEUP_ANY_HIGH : ESP_EXT1_WAKEUP_ANY_LOW);
+    if (enable_door) {
+        const bool hall_is_low = (gpio_get_level(board::kPinHall) == 0);
+        esp_sleep_enable_ext1_wakeup_io(
+            1ULL << board::kPinHall,
+            hall_is_low ? ESP_EXT1_WAKEUP_ANY_HIGH : ESP_EXT1_WAKEUP_ANY_LOW);
+    }
+
+    // Arm ACC_INT (GPIO5) on HIGH: with LIR=0 (20 ms pulse), wait briefly for vibration bursts
+    // to settle, then ALWAYS arm EXT1 so shock wakeup can never be left disabled.
+    if (enable_shock) {
+        for (int i = 0; i < 20 && gpio_get_level(board::kPinAccInt) != 0; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        esp_sleep_enable_ext1_wakeup_io(1ULL << board::kPinAccInt, ESP_EXT1_WAKEUP_ANY_HIGH);
+    }
 
     esp_deep_sleep_start();
 }
@@ -138,38 +154,58 @@ bool check_btn_long_press() {
     return false;
 }
 
-// Resolve pending OTA URL from retained ota_cmd_topic:
-// accepts either a direct "http://..." URL or "install" (reads URL from fleet latest_fw_topic).
-std::string check_pending_ota_url(mqtt_mini::Session &mqtt, const NodeIdentity &id) {
-    const auto cmd = mqtt.check_retained(id.ota_cmd_topic, 15);
-    if (!cmd.has_value() || cmd->empty() || *cmd == "none") {
-        return {};
-    }
+// Fetch all retained commands under <prefix>/<mac>/cmd/# in a single RTT (~2-3 ms).
+// Applies live config updates (e.g. shock_ths) immediately and returns any pending OTA URL.
+std::string process_retained_commands(mqtt_mini::Session &mqtt,
+                                      const NodeIdentity &id,
+                                      const node_config::Config &cfg,
+                                      bool &cfg_updated) {
+    cfg_updated = false;
+    std::string ota_url;
 
-    std::string url;
-    if (cmd->rfind("http://", 0) == 0 || cmd->rfind("https://", 0) == 0) {
-        url = *cmd;
-    } else if (*cmd == "install") {
-        const auto latest = mqtt.check_retained(id.latest_fw_topic, 25);
-        if (latest.has_value() && !latest->empty()) {
-            JsonDocument doc;
-            if (deserializeJson(doc, *latest) == DeserializationError::Ok) {
-                const char *u = doc["url"] | "";
-                if (u[0] != '\0') url = u;
+    const auto msgs = mqtt.fetch_retained_multi(id.cmd_wildcard);
+    for (const auto &msg : msgs) {
+        if (msg.topic == id.ota_cmd_topic) {
+            if (msg.payload.empty() || msg.payload == "none") continue;
+            if (msg.payload.rfind("http://", 0) == 0 || msg.payload.rfind("https://", 0) == 0) {
+                ota_url = msg.payload;
+            } else if (msg.payload == "install") {
+                const auto latest = mqtt.check_retained(id.latest_fw_topic, 25);
+                if (latest.has_value() && !latest->empty()) {
+                    JsonDocument doc;
+                    if (deserializeJson(doc, *latest) == DeserializationError::Ok) {
+                        const char *u = doc["url"] | "";
+                        if (u[0] != '\0') ota_url = u;
+                    }
+                }
+            }
+            if (!ota_url.empty()) {
+                // Consume retained OTA command immediately so the node never loops OTA on reboot.
+                mqtt.publish(id.ota_cmd_topic, "none", mqtt_mini::Qos::AtLeastOnce, true);
+            }
+        } else if (msg.topic == id.shock_ths_cmd_topic && !msg.payload.empty()) {
+            char *end = nullptr;
+            const long raw = std::strtol(msg.payload.c_str(), &end, 10);
+            if (end != msg.payload.c_str() && raw > 0) {
+                const uint16_t clamped = static_cast<uint16_t>(std::clamp<long>(raw, 100L, 3900L));
+                if (clamped != cfg.shock_ths_mg) {
+                    node_config::Config updated = cfg;
+                    updated.shock_ths_mg = clamped;
+                    if (node_config::save(updated) == ESP_OK) {
+                        sensors::reconfigure_lis2dw12_shock(updated.enable_shock, updated.shock_ths_mg);
+                        cfg_updated = true;
+                    }
+                }
             }
         }
     }
 
-    if (!url.empty()) {
-        // Consume retained command immediately so the node never loops OTA on reboot.
-        // Keeping "none" retained also makes future check_retained() calls return in ~3 ms (0 ms wait).
-        mqtt.publish(id.ota_cmd_topic, "none", mqtt_mini::Qos::AtLeastOnce, true);
-    }
-    return url;
+    return ota_url;
 }
 
 std::string build_telemetry_json(const sensors::Readings &r,
                                  uint8_t bat_pct,
+                                 uint16_t shock_ths_mg,
                                  const wifi_fast::Stats &w,
                                  uint32_t boot_count,
                                  std::string_view wake_reason,
@@ -183,6 +219,8 @@ std::string build_telemetry_json(const sensors::Readings &r,
     doc["vbat"]        = round_to(r.vbat_v, 1000.0f);
     doc["bat_pct"]     = bat_pct;
     doc["hall"]        = r.hall_active;
+    doc["shock"]       = r.shock_detected;
+    doc["shock_ths"]   = shock_ths_mg;
     doc["btn"]         = r.btn_pressed;
     doc["rssi"]        = w.rssi;
     doc["ch"]          = w.channel;
@@ -208,6 +246,7 @@ extern "C" void app_main(void) {
 
     std::string_view wake_reason = "cold";
     bool woke_by_btn = false;
+    bool woke_by_shock = false;
     bool enter_portal = false;
     const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
 
@@ -217,7 +256,9 @@ extern "C" void app_main(void) {
             configure_wakeup_inputs();
             // Debounce / glitch filter at ~29 ms after wake: if BTN is already released, sleep immediately.
             if (gpio_get_level(board::kPinBtn) != 0) {
-                enter_deep_sleep(cfg.configured ? cfg.sleep_sec : kUnconfiguredSleepSec);
+                enter_deep_sleep(cfg.configured ? cfg.sleep_sec : kUnconfiguredSleepSec,
+                                 cfg.configured && cfg.enable_door,
+                                 cfg.configured && cfg.enable_shock);
             }
             if (check_btn_long_press()) {
                 enter_portal = true;
@@ -226,6 +267,9 @@ extern "C" void app_main(void) {
                 woke_by_btn = true;
                 wifi_fast::reset_backoff();
             }
+        } else if ((ext1_mask & (1ULL << board::kPinAccInt)) != 0) {
+            wake_reason = "shock";
+            woke_by_shock = true;
         } else if ((ext1_mask & (1ULL << board::kPinHall)) != 0) {
             wake_reason = "hall";
         } else {
@@ -247,7 +291,9 @@ extern "C" void app_main(void) {
         const NodeIdentity id = read_node_identity(cfg.topic_prefix);
         captive_portal::run(id.mac_suffix_upper, kPortalTimeoutSec);
         // If portal timed out without saving, return to deep sleep to protect battery.
-        enter_deep_sleep(cfg.configured ? cfg.sleep_sec : kUnconfiguredSleepSec);
+        enter_deep_sleep(cfg.configured ? cfg.sleep_sec : kUnconfiguredSleepSec,
+                         cfg.configured && cfg.enable_door,
+                         cfg.configured && cfg.enable_shock);
     }
 
     const uint32_t boot_count = wifi_fast::next_boot_count();
@@ -278,7 +324,8 @@ extern "C" void app_main(void) {
     {
         // RAII: sample unloaded battery BEFORE Wi-Fi, trigger enabled I2C sensors in parallel with Wi-Fi;
         // guarantees VEML7700 shutdown and ADC_EN High-Z on scope exit.
-        const sensors::EnabledSensors enabled{cfg.enable_temp_hum, cfg.enable_lux, cfg.enable_door};
+        const sensors::EnabledSensors enabled{
+            cfg.enable_temp_hum, cfg.enable_lux, cfg.enable_door, cfg.enable_shock, cfg.shock_ths_mg};
         sensors::SensorSession sensor_session(is_cold_boot, enabled);
 
         wifi_err = wifi_fast::connect(cfg.wifi_ssid, cfg.wifi_pass,
@@ -291,6 +338,9 @@ extern "C" void app_main(void) {
     if (woke_by_btn) {
         readings.btn_pressed = true;
     }
+    if (woke_by_shock) {
+        readings.shock_detected = true;
+    }
 
     const uint8_t bat_pct = sensors::battery_voltage_to_pct(readings.vbat_v, cfg.battery_type);
 
@@ -302,8 +352,8 @@ extern "C" void app_main(void) {
     if (wifi_err == ESP_OK && cfg.mqtt_enabled) {
         const int64_t t_tx0 = esp_timer_get_time();
         const NodeIdentity id = read_node_identity(cfg.topic_prefix);
-        const std::string payload = build_telemetry_json(readings, bat_pct, wstats, boot_count,
-                                                         wake_reason, prev_fail, prev_run_ms);
+        std::string payload = build_telemetry_json(readings, bat_pct, cfg.shock_ths_mg, wstats,
+                                                   boot_count, wake_reason, prev_fail, prev_run_ms);
 
         const mqtt_mini::BrokerConfig broker{
             cfg.mqtt_ip,
@@ -319,15 +369,22 @@ extern "C" void app_main(void) {
                 if (!wifi_fast::is_discovery_sent()) {
                     if (ha_discovery::publish_all(mqtt, id.node_id, id.mac_suffix_upper,
                                                   cfg.friendly_name, ota_pull::running_version(),
-                                                  id.state_topic, id.ota_cmd_topic, id.latest_fw_topic)) {
+                                                  id.state_topic, id.ota_cmd_topic,
+                                                  id.shock_ths_cmd_topic, id.latest_fw_topic)) {
                         wifi_fast::mark_discovery_sent();
                     }
-                    // Seed retained "none" on cold boot if empty, so future OTA checks return in ~3 ms.
                 }
                 tx_ok = (mqtt.publish(id.state_topic, payload,
                                       mqtt_mini::Qos::AtLeastOnce, true) == ESP_OK);
                 if (tx_ok) {
-                    pending_ota_url = check_pending_ota_url(mqtt, id);
+                    bool cfg_updated = false;
+                    pending_ota_url = process_retained_commands(mqtt, id, cfg, cfg_updated);
+                    if (cfg_updated) {
+                        // Republish state so HA immediately reflects the newly applied config.
+                        payload = build_telemetry_json(readings, bat_pct, cfg.shock_ths_mg, wstats,
+                                                       boot_count, wake_reason, prev_fail, prev_run_ms);
+                        mqtt.publish(id.state_topic, payload, mqtt_mini::Qos::AtLeastOnce, true);
+                    }
                 }
             }
         }
@@ -372,7 +429,7 @@ extern "C" void app_main(void) {
 
     const int64_t app_total_ms = (esp_timer_get_time() - t_app_start) / 1000;
     std::printf("[BOOT #%lu | %s | v%.*s | wake=%.*s | ip_cache=%d arp_cache=%d lease=%lds] "
-                "T=%.2fC RH=%.1f%% Lux=%.1f Vbat=%.3fV(%u%%) Hall=%d | "
+                "T=%.2fC RH=%.1f%% Lux=%.1f Vbat=%.3fV(%u%%) Hall=%d Shock=%d | "
                 "wifi=%lldms(%s,rssi=%d,ch=%u) tx=%lldms(%s) prev_run=%lums app_total=%lldms",
                 static_cast<unsigned long>(boot_count),
                 wstats.is_warm_boot ? "WARM" : "COLD",
@@ -387,6 +444,7 @@ extern "C" void app_main(void) {
                 readings.vbat_v,
                 static_cast<unsigned>(bat_pct),
                 readings.hall_active ? 1 : 0,
+                readings.shock_detected ? 1 : 0,
                 static_cast<long long>(wstats.connect_ms),
                 (wifi_err == ESP_OK) ? "OK" : "FAIL",
                 wstats.rssi,
@@ -417,5 +475,5 @@ extern "C" void app_main(void) {
     s_last_run_ms = static_cast<uint32_t>((esp_timer_get_time() - t_app_start) / 1000);
     s_has_last_run = true;
 
-    enter_deep_sleep(sleep_sec);
+    enter_deep_sleep(sleep_sec, cfg.enable_door, cfg.enable_shock);
 }

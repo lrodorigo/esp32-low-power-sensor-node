@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 #include "driver/gpio.h"
 #include "esp_adc/adc_cali.h"
@@ -28,6 +29,15 @@ constexpr uint16_t kVemlConfShutdown  = 0x0001; // ALS_SD=1 (~0.5 uA)
 constexpr float    kVemlLuxPerCount   = 0.0576f;
 constexpr uint8_t  kLisRegWhoAmI      = 0x0F;
 constexpr uint8_t  kLisRegCtrl1       = 0x20;
+constexpr uint8_t  kLisRegCtrl2       = 0x21;
+constexpr uint8_t  kLisRegCtrl3       = 0x22;
+constexpr uint8_t  kLisRegCtrl4Int1   = 0x23;
+constexpr uint8_t  kLisRegCtrl6       = 0x25;
+constexpr uint8_t  kLisRegWakeUpThs   = 0x34;
+constexpr uint8_t  kLisRegWakeUpDur   = 0x35;
+constexpr uint8_t  kLisRegWakeUpSrc   = 0x38;
+constexpr uint8_t  kLisRegAllIntSrc   = 0x3B;
+constexpr uint8_t  kLisRegCtrl7       = 0x3F;
 constexpr uint8_t  kLisExpectedWhoAmI = 0x44;
 
 constexpr uint8_t sht4x_crc8(const uint8_t *data, std::size_t len) {
@@ -42,14 +52,66 @@ constexpr uint8_t sht4x_crc8(const uint8_t *data, std::size_t len) {
     return crc;
 }
 
+bool lis_write(i2c_master_dev_handle_t lis, uint8_t reg, uint8_t val) {
+    const std::array<uint8_t, 2> tx{reg, val};
+    return i2c_master_transmit(lis, tx.data(), tx.size(), 50) == ESP_OK;
+}
+
+std::optional<uint8_t> lis_read(i2c_master_dev_handle_t lis, uint8_t reg) {
+    uint8_t rx = 0;
+    if (i2c_master_transmit_receive(lis, &reg, 1, &rx, 1, 50) != ESP_OK) {
+        return std::nullopt;
+    }
+    return rx;
+}
+
+bool configure_lis2dw12_registers(i2c_master_dev_handle_t lis, bool enable, uint16_t shock_ths_mg) {
+    const auto who = lis_read(lis, kLisRegWhoAmI);
+    if (!who.has_value()) return false;
+
+    ESP_LOGI(kTag, "LIS2DW12 WHO_AM_I=0x%02X (expected 0x%02X)", *who, kLisExpectedWhoAmI);
+    if (enable) {
+        // 50 Hz LP Mode 1 (~3 uA), HPF enabled (FDS=1), unlatched active-HIGH INT1 (20 ms pulse).
+        // EXT1 hardware on ESP32-C6 reacts in ~10 us and latches wakeup status internally,
+        // while LIR=0 ensures GPIO5 always returns LOW automatically (zero risk of stuck-HIGH).
+        const bool use_4g = (shock_ths_mg > 1900U);
+        const uint8_t ctrl6 = use_4g ? 0x18U : 0x08U; // FS=+/-4g or +/-2g, FDS=1
+        const float lsb_mg = use_4g ? 62.5f : 31.25f;
+        const int steps = static_cast<int>(std::round(static_cast<float>(shock_ths_mg) / lsb_mg));
+        const uint8_t ths_reg = static_cast<uint8_t>(std::clamp(steps, 1, 63));
+
+        bool ok = true;
+        ok &= lis_write(lis, kLisRegCtrl7, 0x00U);     // Disable interrupts while configuring
+        ok &= lis_write(lis, kLisRegCtrl2, 0x04U);     // IF_ADD_INC=1
+        ok &= lis_write(lis, kLisRegCtrl6, ctrl6);     // FS + HPF (FDS=1)
+        ok &= lis_write(lis, kLisRegWakeUpThs, ths_reg);
+        ok &= lis_write(lis, kLisRegWakeUpDur, 0x00U); // Single-sample shock
+        ok &= lis_write(lis, kLisRegCtrl3, 0x00U);     // LIR=0 (pulsed), active-HIGH, push-pull
+        ok &= lis_write(lis, kLisRegCtrl4Int1, 0x20U); // INT1_WU=1 -> GPIO5
+        ok &= lis_write(lis, kLisRegCtrl1, 0x40U);     // 50 Hz, Low-Power Mode 1
+        ok &= lis_write(lis, kLisRegCtrl7, 0x20U);     // INTERRUPTS_ENABLE=1
+        return ok;
+    }
+
+    // Shock disabled: power-down (~50 nA) and clear any previous latch.
+    bool ok = true;
+    ok &= lis_write(lis, kLisRegCtrl7, 0x00U);
+    ok &= lis_write(lis, kLisRegCtrl1, 0x00U);
+    (void)lis_read(lis, kLisRegWakeUpSrc);
+    return ok;
+}
+
 } // namespace
 
 SensorSession::SensorSession(bool is_cold_boot, EnabledSensors enabled)
-    : enabled_(enabled) {
+    : is_cold_boot_(is_cold_boot), enabled_(enabled) {
     gpio_config_t in_cfg{};
     in_cfg.pin_bit_mask = (1ULL << board::kPinBtn);
     if (enabled_.door) {
         in_cfg.pin_bit_mask |= (1ULL << board::kPinHall);
+    }
+    if (enabled_.shock) {
+        in_cfg.pin_bit_mask |= (1ULL << board::kPinAccInt);
     }
     in_cfg.mode = GPIO_MODE_INPUT;
     in_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
@@ -107,18 +169,11 @@ SensorSession::SensorSession(bool is_cold_boot, EnabledSensors enabled)
                 }
             }
 
-            // On cold boot: verify LIS2DW12TR WHO_AM_I and put it in power-down (~50 nA).
+            // Configure LIS2DW12TR once on cold boot (zero I2C traffic on warm wakes with LIR=0).
             if (is_cold_boot) {
                 dev_cfg.device_address = board::kAddrLis2dw12;
-                i2c_master_dev_handle_t lis = nullptr;
-                if (i2c_master_bus_add_device(bus_, &dev_cfg, &lis) == ESP_OK) {
-                    uint8_t who = 0;
-                    if (i2c_master_transmit_receive(lis, &kLisRegWhoAmI, 1, &who, 1, 50) == ESP_OK) {
-                        ESP_LOGI(kTag, "LIS2DW12 WHO_AM_I=0x%02X (expected 0x%02X)", who, kLisExpectedWhoAmI);
-                        const std::array<uint8_t, 2> pd{kLisRegCtrl1, 0x00};
-                        i2c_master_transmit(lis, pd.data(), pd.size(), 50);
-                    }
-                    i2c_master_bus_rm_device(lis);
+                if (i2c_master_bus_add_device(bus_, &dev_cfg, &lis_) == ESP_OK) {
+                    configure_lis2dw12_registers(lis_, enabled_.shock, enabled_.shock_ths_mg);
                 }
             }
         }
@@ -156,6 +211,9 @@ SensorSession::~SensorSession() {
     off_cfg.intr_type = GPIO_INTR_DISABLE;
     gpio_config(&off_cfg);
 
+    if (lis_) {
+        i2c_master_bus_rm_device(lis_);
+    }
     if (veml_) {
         // Ensure VEML7700 is put into shutdown (~0.5 uA instead of ~45 uA).
         veml_write_reg(kVemlRegConf, kVemlConfShutdown);
@@ -184,6 +242,14 @@ std::optional<uint16_t> SensorSession::veml_read_reg(uint8_t reg) const {
         return std::nullopt;
     }
     return static_cast<uint16_t>(rx[0]) | (static_cast<uint16_t>(rx[1]) << 8);
+}
+
+bool SensorSession::lis_write_reg(uint8_t reg, uint8_t val) const {
+    return lis_write(lis_, reg, val);
+}
+
+std::optional<uint8_t> SensorSession::lis_read_reg(uint8_t reg) const {
+    return lis_read(lis_, reg);
 }
 
 float SensorSession::sample_battery_v() const {
@@ -256,6 +322,14 @@ void SensorSession::collect(Readings &out) {
             out.lux = static_cast<float>(*als_raw) * kVemlLuxPerCount;
         }
     }
+
+    if (enabled_.shock && is_cold_boot_ && lis_) {
+        // Clear any startup HPF transient latch after Wi-Fi (HPF has settled by now).
+        (void)lis_read_reg(kLisRegWakeUpSrc);
+    }
+
+    out.shock_detected = shock_detected_;
+    out.shock_axes = shock_axes_;
 }
 
 uint8_t battery_voltage_to_pct(float vbat_v, node_config::BatteryType type) {
@@ -300,6 +374,35 @@ uint8_t battery_voltage_to_pct(float vbat_v, node_config::BatteryType type) {
         }
     }
     return 0;
+}
+
+bool reconfigure_lis2dw12_shock(bool enable, uint16_t threshold_mg) {
+    i2c_master_bus_config_t bus_cfg{};
+    bus_cfg.i2c_port = I2C_NUM_0;
+    bus_cfg.sda_io_num = board::kPinI2cSda;
+    bus_cfg.scl_io_num = board::kPinI2cScl;
+    bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+    bus_cfg.glitch_ignore_cnt = 7;
+    bus_cfg.flags.enable_internal_pullup = false;
+
+    i2c_master_bus_handle_t bus = nullptr;
+    if (i2c_new_master_bus(&bus_cfg, &bus) != ESP_OK) return false;
+
+    i2c_device_config_t dev_cfg{};
+    dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    dev_cfg.scl_speed_hz = board::kI2cFreqHz;
+    dev_cfg.device_address = board::kAddrLis2dw12;
+
+    bool ok = false;
+    i2c_master_dev_handle_t lis = nullptr;
+    if (i2c_master_bus_add_device(bus, &dev_cfg, &lis) == ESP_OK) {
+        ok = configure_lis2dw12_registers(lis, enable, threshold_mg);
+        (void)lis_read(lis, kLisRegWakeUpSrc);
+        (void)lis_read(lis, kLisRegAllIntSrc);
+        i2c_master_bus_rm_device(lis);
+    }
+    i2c_del_master_bus(bus);
+    return ok;
 }
 
 } // namespace sensors

@@ -22,6 +22,11 @@ struct BrokerConfig {
     std::string_view password;
 };
 
+struct Message {
+    std::string topic;
+    std::string payload;
+};
+
 // RAII MQTT 3.1.1 session over a single raw lwIP TCP socket (no TLS, TCP_NODELAY).
 // Connects on construction, supports multiple publishes and retained topic reads,
 // and sends DISCONNECT + closes socket on destruction.
@@ -43,6 +48,11 @@ public:
     // Subscribe (QoS 0) to topic and return any immediately delivered retained payload.
     // Returns std::nullopt if no retained message arrives within wait_ms after SUBACK.
     std::optional<std::string> check_retained(std::string_view topic, int wait_ms = 20);
+
+    // Subscribe (QoS 0) to a topic filter (supports wildcards like "prefix/mac/cmd/#")
+    // and collect all retained messages in a single RTT using SUBSCRIBE + PINGREQ pipelining
+    // (broker delivers SUBACK + all retained PUBLISHes strictly before PINGRESP -> zero wait timeout).
+    std::vector<Message> fetch_retained_multi(std::string_view topic_filter, int max_msgs = 16);
 
 private:
     bool send_all(const uint8_t *buf, std::size_t len) const;

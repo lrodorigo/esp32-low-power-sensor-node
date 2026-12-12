@@ -15,8 +15,10 @@ constexpr const char *kTag          = "node_cfg";
 constexpr const char *kNvsNamespace = "node_cfg";
 constexpr const char *kNvsBlobKeyV1 = "cfg_v1";
 constexpr const char *kNvsBlobKey   = "cfg_v2";
-constexpr const char *kNvsBatKey    = "bat_type";
-constexpr uint32_t    kRtcMagic     = 0xC6CF6003UL;
+constexpr const char *kNvsBatKey      = "bat_type";
+constexpr const char *kNvsShockEnKey  = "en_shock";
+constexpr const char *kNvsShockMgKey  = "shock_mg";
+constexpr uint32_t    kRtcMagic       = 0xC6CF6004UL;
 constexpr uint32_t    kVersion      = 2U;
 
 // Exact v2 blob layout (without trailing extension fields) for seamless OTA NVS compatibility.
@@ -49,6 +51,8 @@ void init_defaults(Config &cfg) {
     cfg = Config{};
     cfg.version      = kVersion;
     cfg.battery_type = BatteryType::Lithium;
+    cfg.enable_shock = true;
+    cfg.shock_ths_mg = 350;
     copy_str(cfg.mqtt_ip, "192.168.1.10");
     copy_str(cfg.topic_prefix, "esp32c6");
 }
@@ -127,6 +131,14 @@ const Config &load() {
         if (nvs_get_u8(nvs.get(), kNvsBatKey, &bat) == ESP_OK && bat <= 1) {
             s_rtc.cfg.battery_type = static_cast<BatteryType>(bat);
         }
+        uint8_t en_shock = 1;
+        if (nvs_get_u8(nvs.get(), kNvsShockEnKey, &en_shock) == ESP_OK) {
+            s_rtc.cfg.enable_shock = (en_shock != 0);
+        }
+        uint16_t shock_mg = 350;
+        if (nvs_get_u16(nvs.get(), kNvsShockMgKey, &shock_mg) == ESP_OK && shock_mg >= 100 && shock_mg <= 3900) {
+            s_rtc.cfg.shock_ths_mg = shock_mg;
+        }
     }
 
     s_rtc.magic = kRtcMagic;
@@ -141,6 +153,8 @@ esp_err_t save(const Config &cfg) {
     copy.configured = (copy.wifi_ssid[0] != '\0');
     if (copy.mqtt_port == 0) copy.mqtt_port = 1883;
     if (copy.sleep_sec < 5) copy.sleep_sec = 5;
+    if (copy.shock_ths_mg < 100) copy.shock_ths_mg = 100;
+    if (copy.shock_ths_mg > 3900) copy.shock_ths_mg = 3900;
     if (copy.topic_prefix[0] == '\0') copy_str(copy.topic_prefix, "esp32c6");
 
     ScopedNvsHandle nvs(kNvsNamespace, NVS_READWRITE);
@@ -152,6 +166,12 @@ esp_err_t save(const Config &cfg) {
     esp_err_t err = nvs_set_blob(nvs.get(), kNvsBlobKey, &copy, kV2BlobSize);
     if (err == ESP_OK) {
         err = nvs_set_u8(nvs.get(), kNvsBatKey, static_cast<uint8_t>(copy.battery_type));
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs.get(), kNvsShockEnKey, copy.enable_shock ? 1 : 0);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u16(nvs.get(), kNvsShockMgKey, copy.shock_ths_mg);
     }
     if (err == ESP_OK) {
         err = nvs_commit(nvs.get());

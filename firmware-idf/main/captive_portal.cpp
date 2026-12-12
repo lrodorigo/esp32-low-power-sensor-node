@@ -99,6 +99,8 @@ button.sec{background:#374151;margin-top:6px;padding:8px;font-size:.85rem}
   <div class="row"><input id="en_door" type="checkbox" checked><label for="en_door">Abilita Sensore Porta/Finestra</label></div>
   <div class="row"><input id="en_lux" type="checkbox" checked><label for="en_lux">Abilita Sensore Luminosità</label></div>
   <div class="row"><input id="en_th" type="checkbox" checked><label for="en_th">Abilita Sensore Temperatura/Umidità</label></div>
+  <div class="row"><input id="en_shock" type="checkbox" checked><label for="en_shock">Abilita Sensore Urto/Vibrazione (LIS2DW12)</label></div>
+  <label>Soglia Urto (mg, 100–3900)</label><input id="shock_mg" type="number" value="350" min="100" max="3900" step="10">
 </div>
 <div class="card">
   <div class="ctitle">Nodo</div>
@@ -130,6 +132,8 @@ async function loadCfg(){
   document.getElementById('en_door').checked=c.enable_door!==false;
   document.getElementById('en_lux').checked=c.enable_lux!==false;
   document.getElementById('en_th').checked=c.enable_temp_hum!==false;
+  document.getElementById('en_shock').checked=c.enable_shock!==false;
+  document.getElementById('shock_mg').value=c.shock_ths_mg||350;
 }
 async function scan(){
   const sel=document.getElementById('nets');
@@ -164,7 +168,9 @@ async function save(){
     led_blink:document.getElementById('led').checked,
     enable_door:document.getElementById('en_door').checked,
     enable_lux:document.getElementById('en_lux').checked,
-    enable_temp_hum:document.getElementById('en_th').checked
+    enable_temp_hum:document.getElementById('en_th').checked,
+    enable_shock:document.getElementById('en_shock').checked,
+    shock_ths_mg:parseInt(document.getElementById('shock_mg').value,10)||350
   };
   const r=await fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   msg.textContent=r.ok?'Saved! Rebooting node...':'Save failed.';
@@ -250,9 +256,11 @@ esp_err_t handle_get_config(httpd_req_t *req) {
     doc["enable_temp_hum"] = c.enable_temp_hum;
     doc["enable_lux"]      = c.enable_lux;
     doc["enable_door"]     = c.enable_door;
+    doc["enable_shock"]    = c.enable_shock;
+    doc["shock_ths_mg"]    = c.shock_ths_mg;
 
     std::string out;
-    out.reserve(256);
+    out.reserve(320);
     serializeJson(doc, out);
 
     httpd_resp_set_type(req, "application/json");
@@ -350,6 +358,9 @@ esp_err_t handle_save(httpd_req_t *req) {
     cfg.enable_temp_hum = doc["enable_temp_hum"] | true;
     cfg.enable_lux      = doc["enable_lux"] | true;
     cfg.enable_door     = doc["enable_door"] | true;
+    cfg.enable_shock    = doc["enable_shock"] | true;
+    const uint16_t raw_shock_mg = doc["shock_ths_mg"] | static_cast<uint16_t>(350);
+    cfg.shock_ths_mg    = std::clamp<uint16_t>(raw_shock_mg, 100U, 3900U);
 
     if (node_config::save(cfg) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "NVS save failed");

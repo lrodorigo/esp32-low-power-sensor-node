@@ -33,8 +33,10 @@ struct Config {
     bool enable_lux{true};
     bool enable_door{true};
 
-    // Stored in a separate NVS key so OTA upgrades preserve existing cfg_v2 credentials.
+    // Stored in separate NVS keys so OTA upgrades preserve existing cfg_v2 credentials.
     BatteryType battery_type{BatteryType::Lithium};
+    bool enable_shock{true};
+    uint16_t shock_ths_mg{350};
 };
 
 // Load configuration: returns RTC-cached copy on warm wake (0 ms, no NVS access),

@@ -71,14 +71,25 @@ bool connect_with_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
     return ok;
 }
 
-std::string extract_publish_payload(uint8_t hdr, const std::vector<uint8_t> &body) {
-    if (body.size() < 2) return {};
+std::optional<Message> extract_publish_message(uint8_t hdr, const std::vector<uint8_t> &body) {
+    if (body.size() < 2) return std::nullopt;
     const uint16_t topic_len = (static_cast<uint16_t>(body[0]) << 8) | body[1];
-    std::size_t offset = 2 + topic_len;
+    if (2U + topic_len > body.size()) return std::nullopt;
+
+    std::size_t offset = 2U + topic_len;
     const uint8_t qos = (hdr >> 1) & 0x03;
     if (qos > 0) offset += 2; // Skip Packet ID for QoS 1/2
-    if (offset > body.size()) return {};
-    return std::string(reinterpret_cast<const char *>(body.data() + offset), body.size() - offset);
+    if (offset > body.size()) return std::nullopt;
+
+    Message msg;
+    msg.topic.assign(reinterpret_cast<const char *>(body.data() + 2), topic_len);
+    msg.payload.assign(reinterpret_cast<const char *>(body.data() + offset), body.size() - offset);
+    return msg;
+}
+
+std::string extract_publish_payload(uint8_t hdr, const std::vector<uint8_t> &body) {
+    auto msg = extract_publish_message(hdr, body);
+    return msg ? std::move(msg->payload) : std::string{};
 }
 
 } // namespace
@@ -271,6 +282,48 @@ std::optional<std::string> Session::check_retained(std::string_view topic, int w
     }
 
     return payload;
+}
+
+std::vector<Message> Session::fetch_retained_multi(std::string_view topic_filter, int max_msgs) {
+    std::vector<Message> msgs;
+    if (!connected_ || topic_filter.empty()) return msgs;
+
+    const uint16_t pkt_id = next_pkt_id_++;
+    if (next_pkt_id_ == 0) next_pkt_id_ = 1;
+
+    // Pipeline SUBSCRIBE + PINGREQ in one TCP send: the broker processes packets in order,
+    // queuing SUBACK + all matching retained PUBLISH packets strictly before PINGRESP.
+    const std::size_t rem_len = 2 + 2 + topic_filter.size() + 1;
+    std::vector<uint8_t> buf;
+    buf.reserve(rem_len + 7);
+    buf.push_back(0x82); // SUBSCRIBE (QoS 1 fixed header)
+    push_varint(buf, rem_len);
+    push_u16_be(buf, pkt_id);
+    push_mqtt_str(buf, topic_filter);
+    buf.push_back(0x00); // Requested QoS 0
+    buf.push_back(0xC0); // PINGREQ
+    buf.push_back(0x00);
+
+    if (!send_all(buf.data(), buf.size())) return msgs;
+
+    std::vector<uint8_t> body;
+    for (int i = 0; i < max_msgs + 4; ++i) {
+        uint8_t hdr = 0;
+        if (!read_packet(hdr, body, kIoTimeoutMs)) break;
+
+        const uint8_t type = hdr & 0xF0;
+        if (type == 0xD0) {
+            // PINGRESP marks the end of all queued retained PUBLISH packets.
+            break;
+        }
+        if (type == 0x30) {
+            if (auto msg = extract_publish_message(hdr, body); msg.has_value()) {
+                msgs.push_back(std::move(*msg));
+            }
+        }
+    }
+
+    return msgs;
 }
 
 } // namespace mqtt_mini

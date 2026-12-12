@@ -14,6 +14,7 @@ bool publish_all(mqtt_mini::Session &mqtt,
                  std::string_view fw_version,
                  std::string_view state_topic,
                  std::string_view ota_cmd_topic,
+                 std::string_view shock_ths_cmd_topic,
                  std::string_view latest_fw_topic);
 
 } // namespace ha_discovery
