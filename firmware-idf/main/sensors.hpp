@@ -64,4 +64,12 @@ uint8_t battery_voltage_to_pct(float vbat_v, node_config::BatteryType type);
 // without rebooting. Opens I2C briefly, writes registers, and tears down I2C.
 bool reconfigure_lis2dw12_shock(bool enable, uint16_t threshold_mg);
 
+struct TempHumSample {
+    std::optional<float> temp_c;
+    std::optional<float> hum_pct;
+};
+
+// Ultra-fast SHT4x-only read (~10 ms) for silent adaptive wakes without Wi-Fi/ADC/VEML7700.
+TempHumSample sample_sht4x_only();
+
 } // namespace sensors

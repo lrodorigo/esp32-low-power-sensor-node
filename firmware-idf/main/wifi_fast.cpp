@@ -391,6 +391,11 @@ void reset_backoff() {
     s_rtc.consecutive_fails = 0;
 }
 
+bool has_pending_backoff() {
+    ensure_rtc_init();
+    return s_rtc.consecutive_fails > 0;
+}
+
 uint32_t record_cycle_result(bool ok, bool used_cached_ip, FailReason reason, uint32_t attempt_ms) {
     ensure_rtc_init();
     if (ok) {

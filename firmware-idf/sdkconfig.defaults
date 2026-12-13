@@ -30,9 +30,11 @@ CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
 
-# Lean lwIP (no extra gratuitous ARP, IPv4 only)
+# Lean lwIP (no extra gratuitous ARP, IPv4 only, fast LAN TCP retransmit)
 CONFIG_LWIP_ESP_GRATUITOUS_ARP=n
 CONFIG_LWIP_IPV6=n
+CONFIG_LWIP_TCP_TMR_INTERVAL=100
+CONFIG_LWIP_TCP_RTO_TIME=300
 
 # Captive portal HTTP server: modern mobile/desktop browsers send >512 B headers
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048

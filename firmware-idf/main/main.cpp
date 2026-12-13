@@ -9,6 +9,7 @@
 
 #include <ArduinoJson.h>
 
+#include "adaptive_sampler.hpp"
 #include "board_pins.hpp"
 #include "captive_portal.hpp"
 #include "ha_discovery.hpp"
@@ -31,6 +32,7 @@ namespace {
 constexpr uint32_t kBtnLongPressMs       = 3000U;
 constexpr uint32_t kPortalTimeoutSec     = 180U;
 constexpr uint32_t kUnconfiguredSleepSec = 300U;
+constexpr uint32_t kAdaptiveBaseSampleS  = 30U;
 
 // Total active runtime (ms) of the previous wake cycle, persisted in RTC memory and reported on wake N+1.
 RTC_DATA_ATTR uint32_t s_last_run_ms = 0;
@@ -205,7 +207,9 @@ std::string process_retained_commands(mqtt_mini::Session &mqtt,
 
 std::string build_telemetry_json(const sensors::Readings &r,
                                  uint8_t bat_pct,
-                                 uint16_t shock_ths_mg,
+                                 const node_config::Config &cfg,
+                                 const adaptive_sampler::Decision &adapt,
+                                 uint32_t sample_s,
                                  const wifi_fast::Stats &w,
                                  uint32_t boot_count,
                                  std::string_view wake_reason,
@@ -220,7 +224,12 @@ std::string build_telemetry_json(const sensors::Readings &r,
     doc["bat_pct"]     = bat_pct;
     doc["hall"]        = r.hall_active;
     doc["shock"]       = r.shock_detected;
-    doc["shock_ths"]   = shock_ths_mg;
+    doc["shock_ths"]   = cfg.shock_ths_mg;
+    doc["adaptive"]    = cfg.adaptive_enabled;
+    doc["max_int"]     = cfg.max_interval_sec;
+    doc["t_std"]       = round_to(adapt.temp_std, 1000.0f);
+    doc["rh_std"]      = round_to(adapt.hum_std, 100.0f);
+    doc["sample_s"]    = sample_s;
     doc["btn"]         = r.btn_pressed;
     doc["rssi"]        = w.rssi;
     doc["ch"]          = w.channel;
@@ -231,7 +240,7 @@ std::string build_telemetry_json(const sensors::Readings &r,
     if (last_run_ms) doc["wake_ms"] = *last_run_ms; else doc["wake_ms"] = nullptr;
 
     std::string out;
-    out.reserve(256);
+    out.reserve(320);
     serializeJson(doc, out);
     return out;
 }
@@ -296,11 +305,43 @@ extern "C" void app_main(void) {
                          cfg.configured && cfg.enable_shock);
     }
 
+    // Fast silent wake path: on timer wakes with adaptive sampling enabled, read SHT4x only (~10 ms)
+    // and return straight to deep sleep without starting Wi-Fi/ADC/VEML7700 if within variance band.
+    adaptive_sampler::Decision adapt_dec{};
+    adapt_dec.next_sleep_sec = cfg.enable_temp_hum ? cfg.sleep_sec : cfg.max_interval_sec;
+    sensors::TempHumSample pre_sht{};
+    bool used_pre_sht = false;
+
+    const bool can_silent_sample = (cause == ESP_SLEEP_WAKEUP_TIMER) &&
+                                   cfg.adaptive_enabled &&
+                                   cfg.enable_temp_hum &&
+                                   !wifi_fast::has_pending_backoff();
+    if (can_silent_sample) {
+        pre_sht = sensors::sample_sht4x_only();
+        adapt_dec = adaptive_sampler::evaluate(
+            pre_sht.temp_c, pre_sht.hum_pct, kAdaptiveBaseSampleS, cfg.max_interval_sec, false);
+        if (!adapt_dec.should_tx) {
+            const int64_t silent_ms = (esp_timer_get_time() - t_app_start) / 1000;
+            std::printf("[SILENT | T=%.2fC(std=%.3f,th=%.2f) RH=%.1f%%(std=%.2f,th=%.1f) | "
+                        "next=%lus wakes=%lu app=%lldms]\n",
+                        pre_sht.temp_c.value_or(-99.9f), adapt_dec.temp_std, adapt_dec.temp_th,
+                        pre_sht.hum_pct.value_or(-1.0f), adapt_dec.hum_std, adapt_dec.hum_th,
+                        static_cast<unsigned long>(adapt_dec.next_sleep_sec),
+                        static_cast<unsigned long>(adapt_dec.silent_wakes),
+                        static_cast<long long>(silent_ms));
+            std::fflush(stdout);
+            enter_deep_sleep(adapt_dec.next_sleep_sec, cfg.enable_door, cfg.enable_shock);
+        }
+        used_pre_sht = true;
+        wake_reason = adapt_dec.reason; // "temp", "hum", or "heartbeat"
+    }
+
     const uint32_t boot_count = wifi_fast::next_boot_count();
     const bool is_cold_boot = (boot_count == 1);
     if (is_cold_boot) {
         s_has_last_run = false;
         s_last_run_ms = 0;
+        adaptive_sampler::reset();
 
         // Immediate triple blink on cold boot to confirm power-on before Wi-Fi starts.
         led_enable_output(0);
@@ -323,9 +364,14 @@ extern "C" void app_main(void) {
 
     {
         // RAII: sample unloaded battery BEFORE Wi-Fi, trigger enabled I2C sensors in parallel with Wi-Fi;
-        // guarantees VEML7700 shutdown and ADC_EN High-Z on scope exit.
+        // skip SHT4x if already sampled in the pre-check above.
         const sensors::EnabledSensors enabled{
-            cfg.enable_temp_hum, cfg.enable_lux, cfg.enable_door, cfg.enable_shock, cfg.shock_ths_mg};
+            cfg.enable_temp_hum && !used_pre_sht,
+            cfg.enable_lux,
+            cfg.enable_door,
+            cfg.enable_shock,
+            cfg.shock_ths_mg,
+        };
         sensors::SensorSession sensor_session(is_cold_boot, enabled);
 
         wifi_err = wifi_fast::connect(cfg.wifi_ssid, cfg.wifi_pass,
@@ -333,6 +379,14 @@ extern "C" void app_main(void) {
                                       wstats);
 
         sensor_session.collect(readings);
+    }
+
+    if (used_pre_sht) {
+        readings.temp_c  = pre_sht.temp_c;
+        readings.hum_pct = pre_sht.hum_pct;
+    } else if (cfg.adaptive_enabled && cfg.enable_temp_hum) {
+        adapt_dec = adaptive_sampler::evaluate(
+            readings.temp_c, readings.hum_pct, kAdaptiveBaseSampleS, cfg.max_interval_sec, true);
     }
 
     if (woke_by_btn) {
@@ -343,6 +397,11 @@ extern "C" void app_main(void) {
     }
 
     const uint8_t bat_pct = sensors::battery_voltage_to_pct(readings.vbat_v, cfg.battery_type);
+    const auto compute_planned_sleep = [&]() -> uint32_t {
+        if (!cfg.enable_temp_hum) return cfg.max_interval_sec;
+        return cfg.adaptive_enabled ? adapt_dec.next_sleep_sec : cfg.sleep_sec;
+    };
+    const uint32_t planned_sample_s = compute_planned_sleep();
 
     int64_t tx_ms = 0;
     bool tx_ok = false;
@@ -352,8 +411,8 @@ extern "C" void app_main(void) {
     if (wifi_err == ESP_OK && cfg.mqtt_enabled) {
         const int64_t t_tx0 = esp_timer_get_time();
         const NodeIdentity id = read_node_identity(cfg.topic_prefix);
-        std::string payload = build_telemetry_json(readings, bat_pct, cfg.shock_ths_mg, wstats,
-                                                   boot_count, wake_reason, prev_fail, prev_run_ms);
+        std::string payload = build_telemetry_json(readings, bat_pct, cfg, adapt_dec, planned_sample_s,
+                                                   wstats, boot_count, wake_reason, prev_fail, prev_run_ms);
 
         const mqtt_mini::BrokerConfig broker{
             cfg.mqtt_ip,
@@ -367,8 +426,13 @@ extern "C" void app_main(void) {
             mqtt_mini::Session mqtt(broker);
             if (mqtt.connected()) {
                 if (!wifi_fast::is_discovery_sent()) {
+                    const uint32_t hb_sec = (cfg.enable_temp_hum && !cfg.adaptive_enabled)
+                                                ? cfg.sleep_sec
+                                                : cfg.max_interval_sec;
+                    const uint32_t expire_after_sec = hb_sec * 2U + 120U;
                     if (ha_discovery::publish_all(mqtt, id.node_id, id.mac_suffix_upper,
                                                   cfg.friendly_name, ota_pull::running_version(),
+                                                  cfg.adaptive_enabled, expire_after_sec,
                                                   id.state_topic, id.ota_cmd_topic,
                                                   id.shock_ths_cmd_topic, id.latest_fw_topic)) {
                         wifi_fast::mark_discovery_sent();
@@ -381,8 +445,8 @@ extern "C" void app_main(void) {
                     pending_ota_url = process_retained_commands(mqtt, id, cfg, cfg_updated);
                     if (cfg_updated) {
                         // Republish state so HA immediately reflects the newly applied config.
-                        payload = build_telemetry_json(readings, bat_pct, cfg.shock_ths_mg, wstats,
-                                                       boot_count, wake_reason, prev_fail, prev_run_ms);
+                        payload = build_telemetry_json(readings, bat_pct, cfg, adapt_dec, compute_planned_sleep(),
+                                                       wstats, boot_count, wake_reason, prev_fail, prev_run_ms);
                         mqtt.publish(id.state_topic, payload, mqtt_mini::Qos::AtLeastOnce, true);
                     }
                 }
@@ -397,10 +461,13 @@ extern "C" void app_main(void) {
 
     const bool cycle_ok = (wifi_err == ESP_OK) && (!cfg.mqtt_enabled || tx_ok);
 
-    // Confirm OTA image and clear persisted failure diagnostics only after a verified cycle.
+    // Confirm OTA image, commit adaptive reference, and clear failure diagnostics only on verified TX.
     if (cycle_ok) {
         ota_pull::confirm_running_app();
         wifi_fast::clear_last_fail();
+        if (cfg.adaptive_enabled && cfg.enable_temp_hum) {
+            adaptive_sampler::commit_tx(readings.temp_c, readings.hum_pct);
+        }
     }
 
     // Execute Pull OTA if requested before tearing down Wi-Fi.
@@ -417,7 +484,10 @@ extern "C" void app_main(void) {
                  : (wifi_err != ESP_OK ? wstats.fail_reason : wifi_fast::FailReason::MqttError);
     const uint32_t attempt_ms = static_cast<uint32_t>((esp_timer_get_time() - t_app_start) / 1000);
     const uint32_t fails = wifi_fast::record_cycle_result(cycle_ok, wstats.used_cached_ip, fail_reason, attempt_ms);
-    const uint32_t sleep_sec = wifi_fast::compute_backoff_sleep_sec(cfg.sleep_sec, fails);
+    const uint32_t base_next_sleep = compute_planned_sleep();
+    const uint32_t sleep_sec = (fails > 0)
+                                   ? wifi_fast::compute_backoff_sleep_sec(base_next_sleep, fails)
+                                   : base_next_sleep;
 
     // Flash LED on TX success: stays lit during wifi_fast::stop() (~10-15 ms) -> ~0 ms extra CPU time.
     int64_t t_led_on = 0;

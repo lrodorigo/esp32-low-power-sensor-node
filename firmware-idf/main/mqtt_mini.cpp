@@ -18,8 +18,8 @@ namespace mqtt_mini {
 namespace {
 
 constexpr const char *kTag = "mqtt_mini";
-constexpr int kConnectTimeoutMs = 600; // Fast abort when broker host is powered off
-constexpr int kIoTimeoutMs      = 1000;
+constexpr int kConnectTimeoutMs = 1200; // Covers 2 lwIP TCP SYN retransmits (300ms + 600ms) with RTO=300ms
+constexpr int kIoTimeoutMs      = 1500;
 
 void push_u16_be(std::vector<uint8_t> &v, uint16_t val) {
     v.push_back(static_cast<uint8_t>(val >> 8));

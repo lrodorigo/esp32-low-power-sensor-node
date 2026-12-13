@@ -50,6 +50,7 @@ void clear_discovery_sent();
 
 // Outage backoff state (covers both Wi-Fi and MQTT broker failures).
 void reset_backoff();
+bool has_pending_backoff();
 uint32_t record_cycle_result(bool ok, bool used_cached_ip, FailReason reason, uint32_t attempt_ms);
 std::string format_last_fail();
 void clear_last_fail();

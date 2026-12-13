@@ -55,6 +55,8 @@ h1{font-size:1.2rem;margin:0;letter-spacing:-.01em}
 .ctitle{font-size:.8rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:#9ca3af;margin:0 0 10px}
 label{display:block;font-size:.85rem;color:#d1d5db;margin:10px 0 4px}
 input,select{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #374151;background:#111827;color:#f9fafb;font-size:.95rem}
+input:disabled{opacity:.42;cursor:not-allowed}
+.dim{opacity:.42}
 .row{display:flex;gap:10px;align-items:center;padding:4px 0}
 .row input[type=checkbox]{width:auto;transform:scale(1.2);accent-color:#10b981}
 .row label{margin:0;cursor:pointer}
@@ -95,12 +97,19 @@ button.sec{background:#374151;margin-top:6px;padding:8px;font-size:.85rem}
   <label>Topic Prefix</label><input id="prefix" maxlength="32" value="esp32c6">
 </div>
 <div class="card">
-  <div class="ctitle">Sensori</div>
+  <div class="ctitle">Temperatura / Umidità</div>
+  <div class="row"><input id="en_th" type="checkbox" checked onchange="syncUi()"><label for="en_th">Abilita Sensore Temperatura/Umidità</label></div>
+  <div id="th_blk">
+    <div class="row" style="margin-top:4px"><input id="adapt_en" type="checkbox" checked onchange="syncUi()"><label for="adapt_en">Adaptive Sampling (T/RH variance)</label></div>
+    <label id="sleep_lbl">Temperature/Humidity sampling (seconds)</label><input id="sleep_s" type="number" value="30" min="5" max="86400">
+  </div>
+</div>
+<div class="card">
+  <div class="ctitle">Altri Sensori</div>
   <div class="row"><input id="en_door" type="checkbox" checked><label for="en_door">Abilita Sensore Porta/Finestra</label></div>
   <div class="row"><input id="en_lux" type="checkbox" checked><label for="en_lux">Abilita Sensore Luminosità</label></div>
-  <div class="row"><input id="en_th" type="checkbox" checked><label for="en_th">Abilita Sensore Temperatura/Umidità</label></div>
-  <div class="row"><input id="en_shock" type="checkbox" checked><label for="en_shock">Abilita Sensore Urto/Vibrazione (LIS2DW12)</label></div>
-  <label>Soglia Urto (mg, 30–3900)</label><input id="shock_mg" type="number" value="350" min="30" max="3900" step="10">
+  <div class="row"><input id="en_shock" type="checkbox" checked onchange="syncUi()"><label for="en_shock">Abilita Sensore Urto/Vibrazione (LIS2DW12)</label></div>
+  <label id="shock_lbl">Soglia Urto (mg, 30–3900)</label><input id="shock_mg" type="number" value="350" min="30" max="3900" step="10">
 </div>
 <div class="card">
   <div class="ctitle">Nodo</div>
@@ -110,7 +119,7 @@ button.sec{background:#374151;margin-top:6px;padding:8px;font-size:.85rem}
     <option value="0">2xAA Lithium (Li-FeS2)</option>
     <option value="1">2xAA Alkaline</option>
   </select>
-  <label>Wake Interval (seconds)</label><input id="sleep_s" type="number" value="30" min="5" max="86400">
+  <label>Max Heartbeat Interval (seconds)</label><input id="max_int" type="number" value="900" min="60" max="86400">
   <div class="row" style="margin-top:8px"><input id="led" type="checkbox" checked><label for="led">LED blink on TX</label></div>
 </div>
 <button onclick="save()">Save &amp; Reboot</button>
@@ -128,12 +137,29 @@ async function loadCfg(){
   document.getElementById('fname').value=c.friendly_name||'';
   document.getElementById('bat_type').value=String(c.battery_type||0);
   document.getElementById('sleep_s').value=c.sleep_sec||30;
+  document.getElementById('adapt_en').checked=c.adaptive_enabled!==false;
+  document.getElementById('max_int').value=c.max_interval_sec||900;
   document.getElementById('led').checked=!!c.led_blink;
   document.getElementById('en_door').checked=c.enable_door!==false;
   document.getElementById('en_lux').checked=c.enable_lux!==false;
   document.getElementById('en_th').checked=c.enable_temp_hum!==false;
   document.getElementById('en_shock').checked=c.enable_shock!==false;
   document.getElementById('shock_mg').value=c.shock_ths_mg||350;
+  syncUi();
+}
+function syncUi(){
+  const th=document.getElementById('en_th').checked;
+  const ad=document.getElementById('adapt_en');
+  const sl=document.getElementById('sleep_s');
+  const blk=document.getElementById('th_blk');
+  const slbl=document.getElementById('sleep_lbl');
+  ad.disabled=!th;
+  sl.disabled=!th||ad.checked;
+  blk.classList.toggle('dim',!th);
+  slbl.classList.toggle('dim',th&&ad.checked);
+  const sh=document.getElementById('en_shock').checked;
+  document.getElementById('shock_mg').disabled=!sh;
+  document.getElementById('shock_lbl').classList.toggle('dim',!sh);
 }
 async function scan(){
   const sel=document.getElementById('nets');
@@ -165,6 +191,8 @@ async function save(){
     friendly_name:document.getElementById('fname').value.trim(),
     battery_type:parseInt(document.getElementById('bat_type').value,10)||0,
     sleep_sec:parseInt(document.getElementById('sleep_s').value,10)||30,
+    adaptive_enabled:document.getElementById('adapt_en').checked,
+    max_interval_sec:parseInt(document.getElementById('max_int').value,10)||900,
     led_blink:document.getElementById('led').checked,
     enable_door:document.getElementById('en_door').checked,
     enable_lux:document.getElementById('en_lux').checked,
@@ -256,11 +284,13 @@ esp_err_t handle_get_config(httpd_req_t *req) {
     doc["enable_temp_hum"] = c.enable_temp_hum;
     doc["enable_lux"]      = c.enable_lux;
     doc["enable_door"]     = c.enable_door;
-    doc["enable_shock"]    = c.enable_shock;
-    doc["shock_ths_mg"]    = c.shock_ths_mg;
+    doc["enable_shock"]     = c.enable_shock;
+    doc["shock_ths_mg"]     = c.shock_ths_mg;
+    doc["adaptive_enabled"] = c.adaptive_enabled;
+    doc["max_interval_sec"] = c.max_interval_sec;
 
     std::string out;
-    out.reserve(320);
+    out.reserve(384);
     serializeJson(doc, out);
 
     httpd_resp_set_type(req, "application/json");
@@ -358,9 +388,12 @@ esp_err_t handle_save(httpd_req_t *req) {
     cfg.enable_temp_hum = doc["enable_temp_hum"] | true;
     cfg.enable_lux      = doc["enable_lux"] | true;
     cfg.enable_door     = doc["enable_door"] | true;
-    cfg.enable_shock    = doc["enable_shock"] | true;
+    cfg.enable_shock     = doc["enable_shock"] | true;
     const uint16_t raw_shock_mg = doc["shock_ths_mg"] | static_cast<uint16_t>(350);
-    cfg.shock_ths_mg    = std::clamp<uint16_t>(raw_shock_mg, 30U, 3900U);
+    cfg.shock_ths_mg     = std::clamp<uint16_t>(raw_shock_mg, 30U, 3900U);
+    cfg.adaptive_enabled = doc["adaptive_enabled"] | true;
+    const uint32_t raw_max_int = doc["max_interval_sec"] | 900U;
+    cfg.max_interval_sec = std::clamp<uint32_t>(raw_max_int, 60U, 86400U);
 
     if (node_config::save(cfg) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "NVS save failed");

@@ -407,4 +407,44 @@ bool reconfigure_lis2dw12_shock(bool enable, uint16_t threshold_mg) {
     return ok;
 }
 
+TempHumSample sample_sht4x_only() {
+    TempHumSample out{};
+
+    i2c_master_bus_config_t bus_cfg{};
+    bus_cfg.i2c_port = I2C_NUM_0;
+    bus_cfg.sda_io_num = board::kPinI2cSda;
+    bus_cfg.scl_io_num = board::kPinI2cScl;
+    bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+    bus_cfg.glitch_ignore_cnt = 7;
+    bus_cfg.flags.enable_internal_pullup = false; // External 4.7k pull-ups (R1/R2)
+
+    i2c_master_bus_handle_t bus = nullptr;
+    if (i2c_new_master_bus(&bus_cfg, &bus) != ESP_OK) return out;
+
+    i2c_device_config_t dev_cfg{};
+    dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    dev_cfg.scl_speed_hz = board::kI2cFreqHz;
+    dev_cfg.device_address = board::kAddrSht4x;
+
+    i2c_master_dev_handle_t sht = nullptr;
+    if (i2c_master_bus_add_device(bus, &dev_cfg, &sht) == ESP_OK) {
+        if (i2c_master_transmit(sht, &kSht4xCmdHighPrec, 1, 50) == ESP_OK) {
+            // SHT4x high-precision measurement takes max 8.3 ms -> wait 9 ms.
+            vTaskDelay(pdMS_TO_TICKS(9));
+            std::array<uint8_t, 6> rx{};
+            if (i2c_master_receive(sht, rx.data(), rx.size(), 50) == ESP_OK) {
+                if (sht4x_crc8(&rx[0], 2) == rx[2] && sht4x_crc8(&rx[3], 2) == rx[5]) {
+                    const uint16_t raw_t  = (static_cast<uint16_t>(rx[0]) << 8) | rx[1];
+                    const uint16_t raw_rh = (static_cast<uint16_t>(rx[3]) << 8) | rx[4];
+                    out.temp_c  = -45.0f + 175.0f * static_cast<float>(raw_t) / 65535.0f;
+                    out.hum_pct = std::clamp(-6.0f + 125.0f * static_cast<float>(raw_rh) / 65535.0f, 0.0f, 100.0f);
+                }
+            }
+        }
+        i2c_master_bus_rm_device(sht);
+    }
+    i2c_del_master_bus(bus);
+    return out;
+}
+
 } // namespace sensors

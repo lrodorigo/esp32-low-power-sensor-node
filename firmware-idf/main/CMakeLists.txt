@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "main.cpp"
+        "adaptive_sampler.cpp"
         "sensors.cpp"
         "wifi_fast.cpp"
         "mqtt_mini.cpp"

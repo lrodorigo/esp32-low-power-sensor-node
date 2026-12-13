@@ -18,7 +18,7 @@ struct SensorSpec {
     std::string_view entity_cat; // empty for primary sensors, "diagnostic" for RSSI/wake
 };
 
-constexpr std::array<SensorSpec, 9> kSensors{{
+constexpr std::array<SensorSpec, 12> kSensors{{
     {"temp",        "Temperature",     "temperature",     "°C",  "{{ value_json.temp }}",        ""},
     {"hum",         "Humidity",        "humidity",        "%",   "{{ value_json.hum }}",         ""},
     {"lux",         "Illuminance",     "illuminance",     "lx",  "{{ value_json.lux }}",         ""},
@@ -28,6 +28,9 @@ constexpr std::array<SensorSpec, 9> kSensors{{
     {"wake_ms",     "Last Wake Time",  "duration",        "ms",  "{{ value_json.wake_ms }}",     "diagnostic"},
     {"wake_reason", "Wake Reason",     "",                "",    "{{ value_json.wake_reason }}", "diagnostic"},
     {"last_fail",   "Last Failure",    "",                "",    "{{ value_json.last_fail }}",   "diagnostic"},
+    {"t_std",       "Temp Std Dev",    "",                "°C",  "{{ value_json.t_std }}",       "diagnostic"},
+    {"rh_std",      "Hum Std Dev",     "",                "%",   "{{ value_json.rh_std }}",      "diagnostic"},
+    {"max_int",     "Max Heartbeat",   "duration",        "s",   "{{ value_json.max_int }}",     "diagnostic"},
 }};
 
 void fill_device_info(JsonObject dev,
@@ -72,6 +75,22 @@ bool publish_config(mqtt_mini::Session &mqtt,
     return mqtt.publish(topic, payload, mqtt_mini::Qos::AtLeastOnce, true) == ESP_OK;
 }
 
+bool clear_config(mqtt_mini::Session &mqtt,
+                  std::string_view component,
+                  std::string_view node_id,
+                  std::string_view key) {
+    std::string topic;
+    topic.reserve(64);
+    topic += "homeassistant/";
+    topic += component;
+    topic += '/';
+    topic += node_id;
+    topic += '/';
+    topic += key;
+    topic += "/config";
+    return mqtt.publish(topic, "", mqtt_mini::Qos::AtLeastOnce, true) == ESP_OK;
+}
+
 } // namespace
 
 bool publish_all(mqtt_mini::Session &mqtt,
@@ -79,6 +98,8 @@ bool publish_all(mqtt_mini::Session &mqtt,
                  std::string_view mac_suffix_upper,
                  std::string_view friendly_name,
                  std::string_view fw_version,
+                 bool adaptive_enabled,
+                 uint32_t expire_after_sec,
                  std::string_view state_topic,
                  std::string_view ota_cmd_topic,
                  std::string_view shock_ths_cmd_topic,
@@ -91,6 +112,7 @@ bool publish_all(mqtt_mini::Session &mqtt,
         doc["uniq_id"] = std::string(node_id) + "_" + std::string(s.key);
         doc["stat_t"]  = state_topic;
         doc["val_tpl"] = s.val_tpl;
+        doc["exp_aft"] = expire_after_sec;
         if (!s.unit.empty())       doc["stat_cla"] = "measurement";
         if (!s.dev_class.empty())  doc["dev_cla"] = s.dev_class;
         if (!s.unit.empty())       doc["unit_of_meas"] = s.unit;
@@ -108,6 +130,7 @@ bool publish_all(mqtt_mini::Session &mqtt,
         doc["stat_t"]  = state_topic;
         doc["val_tpl"] = "{{ 'OFF' if value_json.hall else 'ON' }}";
         doc["dev_cla"] = "door";
+        doc["exp_aft"] = expire_after_sec;
         fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
 
         all_ok &= publish_config(mqtt, "binary_sensor", node_id, "hall", doc);
@@ -122,6 +145,7 @@ bool publish_all(mqtt_mini::Session &mqtt,
         doc["val_tpl"] = "{{ 'ON' if value_json.shock else 'OFF' }}";
         doc["dev_cla"] = "vibration";
         doc["off_dly"] = 5;
+        doc["exp_aft"] = expire_after_sec;
         fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
 
         all_ok &= publish_config(mqtt, "binary_sensor", node_id, "shock", doc);
@@ -146,6 +170,40 @@ bool publish_all(mqtt_mini::Session &mqtt,
 
         all_ok &= publish_config(mqtt, "number", node_id, "shock_ths", doc);
     }
+
+    // Diagnostic sensor: fixed T/RH sample interval (only exposed when adaptive mode is OFF).
+    if (!adaptive_enabled) {
+        JsonDocument doc;
+        doc["name"]         = "Temperature Sample Interval";
+        doc["uniq_id"]      = std::string(node_id) + "_sample_s";
+        doc["stat_t"]       = state_topic;
+        doc["val_tpl"]      = "{{ value_json.sample_s }}";
+        doc["dev_cla"]      = "duration";
+        doc["unit_of_meas"] = "s";
+        doc["ent_cat"]      = "diagnostic";
+        doc["exp_aft"]      = expire_after_sec;
+        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+        all_ok &= publish_config(mqtt, "sensor", node_id, "sample_s", doc);
+    } else {
+        all_ok &= clear_config(mqtt, "sensor", node_id, "sample_s");
+    }
+
+    // Diagnostic binary sensor: Adaptive Sampling status (read-only; configured via Captive Portal).
+    {
+        JsonDocument doc;
+        doc["name"]    = "Adaptive Sampling";
+        doc["uniq_id"] = std::string(node_id) + "_adaptive_diag";
+        doc["stat_t"]  = state_topic;
+        doc["val_tpl"] = "{{ 'ON' if value_json.adaptive else 'OFF' }}";
+        doc["ent_cat"] = "diagnostic";
+        doc["exp_aft"] = expire_after_sec;
+        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+        all_ok &= publish_config(mqtt, "binary_sensor", node_id, "adaptive", doc);
+    }
+
+    // Clean up legacy writable switch/number configs if present from earlier 0.4.x builds.
+    all_ok &= clear_config(mqtt, "switch", node_id, "adaptive");
+    all_ok &= clear_config(mqtt, "number", node_id, "max_int");
 
     // Native HA Update entity: clicking "Install" publishes retained "install" to ota_cmd_topic.
     {

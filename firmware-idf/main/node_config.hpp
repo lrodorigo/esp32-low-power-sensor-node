@@ -37,6 +37,8 @@ struct Config {
     BatteryType battery_type{BatteryType::Lithium};
     bool enable_shock{true};
     uint16_t shock_ths_mg{350};
+    bool adaptive_enabled{true};
+    uint32_t max_interval_sec{900}; // Max heartbeat interval (15 min default) when adaptive is active
 };
 
 // Load configuration: returns RTC-cached copy on warm wake (0 ms, no NVS access),
