@@ -29,6 +29,9 @@ Decision evaluate(const std::optional<float> &temp_c,
 void commit_tx(const std::optional<float> &temp_c,
                const std::optional<float> &hum_pct);
 
+// Return the currently scheduled RTC sampling interval (or fallback_sec if uninitialized).
+uint32_t current_sleep_sec(uint32_t fallback_sec);
+
 // Reset RTC adaptive state (e.g. on cold boot or config change).
 void reset();
 

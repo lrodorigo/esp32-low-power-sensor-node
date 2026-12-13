@@ -98,7 +98,7 @@ bool publish_all(mqtt_mini::Session &mqtt,
                  std::string_view mac_suffix_upper,
                  std::string_view friendly_name,
                  std::string_view fw_version,
-                 bool adaptive_enabled,
+                 const EnabledFlags &flags,
                  uint32_t expire_after_sec,
                  std::string_view state_topic,
                  std::string_view ota_cmd_topic,
@@ -107,6 +107,13 @@ bool publish_all(mqtt_mini::Session &mqtt,
     bool all_ok = true;
 
     for (const auto &s : kSensors) {
+        const bool enabled =
+            (s.key == "temp" || s.key == "hum" || s.key == "t_std" || s.key == "rh_std") ? flags.temp_hum :
+            (s.key == "lux") ? flags.lux : true;
+        if (!enabled) {
+            all_ok &= clear_config(mqtt, "sensor", node_id, s.key);
+            continue;
+        }
         JsonDocument doc;
         doc["name"]    = s.name;
         doc["uniq_id"] = std::string(node_id) + "_" + std::string(s.key);
@@ -122,8 +129,8 @@ bool publish_all(mqtt_mini::Session &mqtt,
         all_ok &= publish_config(mqtt, "sensor", node_id, s.key, doc);
     }
 
-    // Binary sensor: SM353LT Hall magnetic sensor (HA device_class "door": OFF = closed/magnet, ON = open/no magnet)
-    {
+    // Binary sensor: SM353LT Hall magnetic sensor (only published when door sensor is enabled).
+    if (flags.door) {
         JsonDocument doc;
         doc["name"]    = "Hall Sensor";
         doc["uniq_id"] = std::string(node_id) + "_hall";
@@ -134,45 +141,50 @@ bool publish_all(mqtt_mini::Session &mqtt,
         fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
 
         all_ok &= publish_config(mqtt, "binary_sensor", node_id, "hall", doc);
+    } else {
+        all_ok &= clear_config(mqtt, "binary_sensor", node_id, "hall");
     }
 
-    // Binary sensor: LIS2DW12TR shock/vibration detector (auto-resets to OFF in HA after 5 s).
-    {
-        JsonDocument doc;
-        doc["name"]    = "Shock";
-        doc["uniq_id"] = std::string(node_id) + "_shock";
-        doc["stat_t"]  = state_topic;
-        doc["val_tpl"] = "{{ 'ON' if value_json.shock else 'OFF' }}";
-        doc["dev_cla"] = "vibration";
-        doc["off_dly"] = 5;
-        doc["exp_aft"] = expire_after_sec;
-        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+    // Binary sensor + threshold number: LIS2DW12TR shock detector (only published when shock is enabled).
+    if (flags.shock) {
+        {
+            JsonDocument doc;
+            doc["name"]    = "Shock";
+            doc["uniq_id"] = std::string(node_id) + "_shock";
+            doc["stat_t"]  = state_topic;
+            doc["val_tpl"] = "{{ 'ON' if value_json.shock else 'OFF' }}";
+            doc["dev_cla"] = "vibration";
+            doc["off_dly"] = 5;
+            doc["exp_aft"] = expire_after_sec;
+            fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
 
-        all_ok &= publish_config(mqtt, "binary_sensor", node_id, "shock", doc);
+            all_ok &= publish_config(mqtt, "binary_sensor", node_id, "shock", doc);
+        }
+        {
+            JsonDocument doc;
+            doc["name"]         = "Shock Threshold";
+            doc["uniq_id"]      = std::string(node_id) + "_shock_ths";
+            doc["stat_t"]       = state_topic;
+            doc["val_tpl"]      = "{{ value_json.shock_ths }}";
+            doc["cmd_t"]        = shock_ths_cmd_topic;
+            doc["min"]          = 30;
+            doc["max"]          = 3900;
+            doc["step"]         = 10;
+            doc["unit_of_meas"] = "mg";
+            doc["mode"]         = "box";
+            doc["ret"]          = true;
+            doc["ent_cat"]      = "config";
+            fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+
+            all_ok &= publish_config(mqtt, "number", node_id, "shock_ths", doc);
+        }
+    } else {
+        all_ok &= clear_config(mqtt, "binary_sensor", node_id, "shock");
+        all_ok &= clear_config(mqtt, "number", node_id, "shock_ths");
     }
 
-    // Native HA Number entity: LIS2DW12TR shock threshold (mg), retained under cmd/shock_ths.
-    {
-        JsonDocument doc;
-        doc["name"]         = "Shock Threshold";
-        doc["uniq_id"]      = std::string(node_id) + "_shock_ths";
-        doc["stat_t"]       = state_topic;
-        doc["val_tpl"]      = "{{ value_json.shock_ths }}";
-        doc["cmd_t"]        = shock_ths_cmd_topic;
-        doc["min"]          = 30;
-        doc["max"]          = 3900;
-        doc["step"]         = 10;
-        doc["unit_of_meas"] = "mg";
-        doc["mode"]         = "box";
-        doc["ret"]          = true;
-        doc["ent_cat"]      = "config";
-        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
-
-        all_ok &= publish_config(mqtt, "number", node_id, "shock_ths", doc);
-    }
-
-    // Diagnostic sensor: fixed T/RH sample interval (only exposed when adaptive mode is OFF).
-    if (!adaptive_enabled) {
+    // Diagnostic sensor: fixed T/RH sample interval (only exposed when T/RH is ON and adaptive is OFF).
+    if (flags.temp_hum && !flags.adaptive) {
         JsonDocument doc;
         doc["name"]         = "Temperature Sample Interval";
         doc["uniq_id"]      = std::string(node_id) + "_sample_s";

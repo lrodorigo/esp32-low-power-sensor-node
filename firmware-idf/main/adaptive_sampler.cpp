@@ -11,7 +11,7 @@ namespace adaptive_sampler {
 
 namespace {
 
-constexpr uint32_t kRtcMagic       = 0xC6AD4901UL;
+constexpr uint32_t kRtcMagic       = 0xC6AD4902UL;
 constexpr float    kAlpha          = 0.20f; // EWMA forgetting factor (~5-10 samples memory)
 constexpr float    kSigmaMult      = 3.0f;  // Adaptive band = clamp(3 * sigma, min, max)
 constexpr float    kTempDeltaMin   = 0.20f; // degC
@@ -33,6 +33,7 @@ struct RtcState {
     uint32_t magic;
     AxisState temp;
     AxisState hum;
+    bool     has_last_tx;
     int64_t  last_tx_epoch_s;
     uint32_t current_sample_sec;
     uint32_t silent_wakes;
@@ -93,7 +94,7 @@ Decision evaluate(const std::optional<float> &temp_c,
     ensure_init(base_s);
 
     const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
-    const int64_t elapsed_s = (s_rtc.last_tx_epoch_s > 0 && now_s >= s_rtc.last_tx_epoch_s)
+    const int64_t elapsed_s = (s_rtc.has_last_tx && now_s >= s_rtc.last_tx_epoch_s)
                                   ? (now_s - s_rtc.last_tx_epoch_s)
                                   : static_cast<int64_t>(max_s);
 
@@ -150,7 +151,7 @@ Decision evaluate(const std::optional<float> &temp_c,
         ++s_rtc.silent_wakes;
         d.silent_wakes = s_rtc.silent_wakes;
         // Clamp sleep so we never overshoot the max_interval heartbeat deadline.
-        const int64_t rem_s = std::max<int64_t>(base_s, static_cast<int64_t>(max_s) - elapsed_s);
+        const int64_t rem_s = std::max<int64_t>(5, static_cast<int64_t>(max_s) - elapsed_s);
         d.next_sleep_sec = static_cast<uint32_t>(
             std::min<int64_t>(s_rtc.current_sample_sec, rem_s));
     }
@@ -169,8 +170,16 @@ void commit_tx(const std::optional<float> &temp_c,
         s_rtc.hum.last_sent = *hum_pct;
         s_rtc.hum.has_sent = true;
     }
+    s_rtc.has_last_tx = true;
     s_rtc.last_tx_epoch_s = static_cast<int64_t>(std::time(nullptr));
     s_rtc.silent_wakes = 0;
+}
+
+uint32_t current_sleep_sec(uint32_t fallback_sec) {
+    if (s_rtc.magic == kRtcMagic && s_rtc.current_sample_sec >= 5U) {
+        return s_rtc.current_sample_sec;
+    }
+    return fallback_sec;
 }
 
 void reset() {

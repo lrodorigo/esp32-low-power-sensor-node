@@ -12,6 +12,7 @@ enum class FailReason : uint8_t {
     WifiTimeout,
     WifiLowRssi,
     MqttError,
+    OtaError,
 };
 
 struct Stats {

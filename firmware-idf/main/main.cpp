@@ -21,6 +21,7 @@
 
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_rom_sys.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -172,17 +173,18 @@ std::string process_retained_commands(mqtt_mini::Session &mqtt,
             if (msg.payload.rfind("http://", 0) == 0 || msg.payload.rfind("https://", 0) == 0) {
                 ota_url = msg.payload;
             } else if (msg.payload == "install") {
-                const auto latest = mqtt.check_retained(id.latest_fw_topic, 25);
-                if (latest.has_value() && !latest->empty()) {
+                const auto latest_msgs = mqtt.fetch_retained_multi(id.latest_fw_topic, 1);
+                if (!latest_msgs.empty() && !latest_msgs.front().payload.empty()) {
                     JsonDocument doc;
-                    if (deserializeJson(doc, *latest) == DeserializationError::Ok) {
+                    if (deserializeJson(doc, latest_msgs.front().payload) == DeserializationError::Ok) {
                         const char *u = doc["url"] | "";
                         if (u[0] != '\0') ota_url = u;
                     }
                 }
             }
             if (!ota_url.empty()) {
-                // Consume retained OTA command immediately so the node never loops OTA on reboot.
+                // Consume retained OTA command immediately to prevent battery-draining OTA loops
+                // if the local HTTP server is down; OTA failure is reported via Last Failure on HA.
                 mqtt.publish(id.ota_cmd_topic, "none", mqtt_mini::Qos::AtLeastOnce, true);
             }
         } else if (msg.topic == id.shock_ths_cmd_topic && !msg.payload.empty()) {
@@ -265,7 +267,14 @@ extern "C" void app_main(void) {
             configure_wakeup_inputs();
             // Debounce / glitch filter at ~29 ms after wake: if BTN is already released, sleep immediately.
             if (gpio_get_level(board::kPinBtn) != 0) {
-                enter_deep_sleep(cfg.configured ? cfg.sleep_sec : kUnconfiguredSleepSec,
+                const uint32_t fallback_s = cfg.configured
+                                                ? (cfg.enable_temp_hum
+                                                       ? (cfg.adaptive_enabled
+                                                              ? adaptive_sampler::current_sleep_sec(kAdaptiveBaseSampleS)
+                                                              : cfg.sleep_sec)
+                                                       : cfg.max_interval_sec)
+                                                : kUnconfiguredSleepSec;
+                enter_deep_sleep(fallback_s,
                                  cfg.configured && cfg.enable_door,
                                  cfg.configured && cfg.enable_shock);
             }
@@ -300,7 +309,10 @@ extern "C" void app_main(void) {
         const NodeIdentity id = read_node_identity(cfg.topic_prefix);
         captive_portal::run(id.mac_suffix_upper, kPortalTimeoutSec);
         // If portal timed out without saving, return to deep sleep to protect battery.
-        enter_deep_sleep(cfg.configured ? cfg.sleep_sec : kUnconfiguredSleepSec,
+        const uint32_t fallback_s = cfg.configured
+                                        ? (cfg.enable_temp_hum ? cfg.sleep_sec : cfg.max_interval_sec)
+                                        : kUnconfiguredSleepSec;
+        enter_deep_sleep(fallback_s,
                          cfg.configured && cfg.enable_door,
                          cfg.configured && cfg.enable_shock);
     }
@@ -430,9 +442,11 @@ extern "C" void app_main(void) {
                                                 ? cfg.sleep_sec
                                                 : cfg.max_interval_sec;
                     const uint32_t expire_after_sec = hb_sec * 2U + 120U;
+                    const ha_discovery::EnabledFlags flags{
+                        cfg.enable_temp_hum, cfg.enable_lux, cfg.enable_door, cfg.enable_shock, cfg.adaptive_enabled};
                     if (ha_discovery::publish_all(mqtt, id.node_id, id.mac_suffix_upper,
                                                   cfg.friendly_name, ota_pull::running_version(),
-                                                  cfg.adaptive_enabled, expire_after_sec,
+                                                  flags, expire_after_sec,
                                                   id.state_topic, id.ota_cmd_topic,
                                                   id.shock_ths_cmd_topic, id.latest_fw_topic)) {
                         wifi_fast::mark_discovery_sent();
@@ -471,19 +485,22 @@ extern "C" void app_main(void) {
     }
 
     // Execute Pull OTA if requested before tearing down Wi-Fi.
+    bool ota_failed = false;
     if (wifi_err == ESP_OK && !pending_ota_url.empty()) {
         if (ota_pull::run(pending_ota_url) == ESP_OK) {
             wifi_fast::clear_discovery_sent();
             wifi_fast::stop();
             esp_restart();
         }
+        ota_failed = true;
     }
 
     const wifi_fast::FailReason fail_reason =
-        cycle_ok ? wifi_fast::FailReason::None
-                 : (wifi_err != ESP_OK ? wstats.fail_reason : wifi_fast::FailReason::MqttError);
+        ota_failed ? wifi_fast::FailReason::OtaError
+                   : (cycle_ok ? wifi_fast::FailReason::None
+                               : (wifi_err != ESP_OK ? wstats.fail_reason : wifi_fast::FailReason::MqttError));
     const uint32_t attempt_ms = static_cast<uint32_t>((esp_timer_get_time() - t_app_start) / 1000);
-    const uint32_t fails = wifi_fast::record_cycle_result(cycle_ok, wstats.used_cached_ip, fail_reason, attempt_ms);
+    const uint32_t fails = wifi_fast::record_cycle_result(cycle_ok && !ota_failed, wstats.used_cached_ip, fail_reason, attempt_ms);
     const uint32_t base_next_sleep = compute_planned_sleep();
     const uint32_t sleep_sec = (fails > 0)
                                    ? wifi_fast::compute_backoff_sleep_sec(base_next_sleep, fails)
@@ -536,9 +553,9 @@ extern "C" void app_main(void) {
     std::fflush(stdout);
 
     if (do_led_blink) {
-        const int64_t led_elapsed_ms = (esp_timer_get_time() - t_led_on) / 1000;
-        if (led_elapsed_ms < 10) {
-            vTaskDelay(pdMS_TO_TICKS(10 - led_elapsed_ms));
+        const int64_t led_elapsed_us = esp_timer_get_time() - t_led_on;
+        if (led_elapsed_us < 10'000) {
+            esp_rom_delay_us(static_cast<uint32_t>(10'000 - led_elapsed_us));
         }
         led_set_disabled();
     }

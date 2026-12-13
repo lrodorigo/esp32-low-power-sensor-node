@@ -181,8 +181,15 @@ void wifi_event_handler(void *, esp_event_base_t base, int32_t id, void *data) {
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         if (!s_using_cached_ip) {
-            // Fresh DHCP lease obtained: persist IP info and real T1 renewal deadline.
+            // Fresh DHCP lease obtained: invalidate static ARP if IP/gw/netmask changed.
             auto *ev = static_cast<ip_event_got_ip_t *>(data);
+            if (!s_rtc.has_ip ||
+                ev->ip_info.ip.addr != s_rtc.ip_info.ip.addr ||
+                ev->ip_info.gw.addr != s_rtc.ip_info.gw.addr ||
+                ev->ip_info.netmask.addr != s_rtc.ip_info.netmask.addr) {
+                s_rtc.has_gw_mac = false;
+                s_rtc.has_peer_mac = false;
+            }
             s_rtc.ip_info = ev->ip_info;
             s_rtc.has_ip = true;
             const uint32_t renew_sec = read_dhcp_renew_sec();
@@ -320,6 +327,11 @@ esp_err_t connect(std::string_view ssid, std::string_view password,
             stats.connect_ms = (esp_timer_get_time() - t0) / 1000;
             return ESP_FAIL;
         }
+        if (s_rtc.has_ap && std::memcmp(s_rtc.bssid.data(), ap_info.bssid, s_rtc.bssid.size()) != 0) {
+            // Roamed to a different AP/BSSID: drop cached static ARP entries so they refresh cleanly.
+            s_rtc.has_gw_mac = false;
+            s_rtc.has_peer_mac = false;
+        }
         std::memcpy(s_rtc.bssid.data(), ap_info.bssid, s_rtc.bssid.size());
         s_rtc.channel = ap_info.primary;
         s_rtc.has_ap = true;
@@ -424,6 +436,7 @@ std::string format_last_fail() {
         case FailReason::WifiTimeout: tag = "wifi"; break;
         case FailReason::WifiLowRssi: tag = "rssi"; break;
         case FailReason::MqttError:   tag = "mqtt"; break;
+        case FailReason::OtaError:    tag = "ota"; break;
         default: break;
     }
     std::string out(tag);
@@ -445,14 +458,15 @@ void clear_last_fail() {
 uint32_t compute_backoff_sleep_sec(uint32_t base_sec, uint32_t consecutive_fails) {
     switch (consecutive_fails) {
         case 0:  return base_sec;
-        case 1:  return std::max<uint32_t>(base_sec * 2, 60U);   // 1 min
-        case 2:  return std::max<uint32_t>(base_sec * 6, 300U);  // 5 min
-        case 3:  return std::max<uint32_t>(base_sec * 20, 900U); // 15 min
-        default: return 1800U;                                   // 30 min cap
+        case 1:  return 60U;   // 1 min
+        case 2:  return 300U;  // 5 min
+        case 3:  return 900U;  // 15 min
+        default: return 1800U; // 30 min hard cap
     }
 }
 
 void stop() {
+    s_suppress_events = true;
     esp_wifi_disconnect();
     esp_wifi_stop();
 }

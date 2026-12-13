@@ -108,7 +108,7 @@ esp_err_t run(std::string_view url) {
         const int read_kb = esp_https_ota_get_image_len_read(handle) / 1024;
         if (read_kb - last_logged_kb >= 64) {
             last_logged_kb = read_kb;
-            if (total_size > 0) {
+            if (total_size >= 1024) {
                 const int pct = (read_kb * 100) / (total_size / 1024);
                 std::printf("[OTA] %d / %d KB (%d%%)\n", read_kb, total_size / 1024, pct);
             } else {

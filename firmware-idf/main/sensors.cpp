@@ -298,10 +298,11 @@ void SensorSession::collect(Readings &out) {
     out.hall_active = enabled_.door ? (gpio_get_level(board::kPinHall) == 0) : false;
     out.btn_pressed = (gpio_get_level(board::kPinBtn) == 0);
 
-    // Ensure at least 10 ms have elapsed for both SHT4x and C3 (normally 0 ms wait after Wi-Fi).
-    const int64_t elapsed_ms = (esp_timer_get_time() - trigger_time_us_) / 1000;
-    if (elapsed_ms < 10) {
-        vTaskDelay(pdMS_TO_TICKS(10 - elapsed_ms));
+    // Ensure at least 10 ms have elapsed for SHT4x high-precision conversion (max 8.3 ms).
+    // Use esp_rom_delay_us instead of vTaskDelay(pdMS_TO_TICKS(<10)) which truncates to 0 ticks at 100 Hz!
+    const int64_t elapsed_us = esp_timer_get_time() - trigger_time_us_;
+    if (elapsed_us < 10'000) {
+        esp_rom_delay_us(static_cast<uint32_t>(10'000 - elapsed_us));
     }
 
     out.vbat_v = vbat_v_;
@@ -429,8 +430,9 @@ TempHumSample sample_sht4x_only() {
     i2c_master_dev_handle_t sht = nullptr;
     if (i2c_master_bus_add_device(bus, &dev_cfg, &sht) == ESP_OK) {
         if (i2c_master_transmit(sht, &kSht4xCmdHighPrec, 1, 50) == ESP_OK) {
-            // SHT4x high-precision measurement takes max 8.3 ms -> wait 9 ms.
-            vTaskDelay(pdMS_TO_TICKS(9));
+            // SHT4x high-precision measurement takes max 8.3 ms -> wait 9.0 ms exact.
+            // Do NOT use vTaskDelay(pdMS_TO_TICKS(9)): at 100 Hz FreeRTOS tick it truncates to 0 ticks!
+            esp_rom_delay_us(9000);
             std::array<uint8_t, 6> rx{};
             if (i2c_master_receive(sht, rx.data(), rx.size(), 50) == ESP_OK) {
                 if (sht4x_crc8(&rx[0], 2) == rx[2] && sht4x_crc8(&rx[3], 2) == rx[5]) {

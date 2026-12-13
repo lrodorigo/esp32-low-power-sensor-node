@@ -1,5 +1,6 @@
 #include "mqtt_mini.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <array>
 #include <cerrno>
@@ -154,6 +155,8 @@ Session::~Session() {
         send_all(kDisconnect.data(), kDisconnect.size());
     }
     if (fd_ >= 0) {
+        // Send graceful TCP FIN before closing so lwIP does not emit RST on unread bytes.
+        ::shutdown(fd_, SHUT_WR);
         ::close(fd_);
     }
 }
@@ -203,7 +206,19 @@ bool Session::read_packet(uint8_t &hdr, std::vector<uint8_t> &body, int timeout_
     if (!wait_readable(timeout_ms)) return false;
     if (!recv_exact(&hdr, 1)) return false;
     std::size_t rem_len = 0;
-    if (!read_varint(rem_len) || rem_len > 1024) return false;
+    if (!read_varint(rem_len)) return false;
+    if (rem_len > 1024) {
+        // Drain oversized packet so the TCP stream stays synchronized for subsequent reads.
+        std::array<uint8_t, 64> sink{};
+        std::size_t left = rem_len;
+        while (left > 0) {
+            const std::size_t chunk = std::min(left, sink.size());
+            if (!recv_exact(sink.data(), chunk)) return false;
+            left -= chunk;
+        }
+        body.clear();
+        return false;
+    }
     body.resize(rem_len);
     if (rem_len > 0 && !recv_exact(body.data(), rem_len)) return false;
     return true;
@@ -232,10 +247,25 @@ esp_err_t Session::publish(std::string_view topic,
     if (!send_all(pub.data(), pub.size())) return ESP_FAIL;
 
     if (qos1) {
-        std::array<uint8_t, 4> ack{};
-        if (!recv_exact(ack.data(), ack.size()) || ack[0] != 0x40 ||
-            ack[2] != static_cast<uint8_t>(pkt_id >> 8) ||
-            ack[3] != static_cast<uint8_t>(pkt_id & 0xFF)) {
+        // Read packets until PUBACK arrives, discarding any interleaved PUBLISH packets
+        // (e.g. broker echo when publishing to a topic matching an active cmd/# subscription).
+        std::vector<uint8_t> body;
+        bool got_puback = false;
+        for (int i = 0; i < 8; ++i) {
+            uint8_t hdr = 0;
+            if (!read_packet(hdr, body, kIoTimeoutMs)) break;
+            const uint8_t type = hdr & 0xF0;
+            if (type == 0x40 && body.size() == 2 &&
+                body[0] == static_cast<uint8_t>(pkt_id >> 8) &&
+                body[1] == static_cast<uint8_t>(pkt_id & 0xFF)) {
+                got_puback = true;
+                break;
+            }
+            if (type != 0x30) {
+                break;
+            }
+        }
+        if (!got_puback) {
             ESP_LOGW(kTag, "MQTT PUBACK failed");
             return ESP_FAIL;
         }
