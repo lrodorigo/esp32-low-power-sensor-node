@@ -30,13 +30,13 @@ WALL_FRONT = 1.6     # Front wall (+Y, toward room)
 WALL_BACK = 1.4      # Flat back wall (-Y, taped directly to window frame)
 WALL_BOT = 2.0       # Bottom floor (thick enough for smooth R=1.6 mm bottom fillet)
 
-R_FRONT_OUT = 6.5    # Big pillowy front vertical corners!
+R_FRONT_OUT = 5.5    # Pillowy rounded front vertical corners (keeps >=1.2 mm wall over R_FRONT_IN=3.5)
 R_BACK_OUT = 2.5     # Clean back corners (keeps wide flat tape surface & clears BT1)
-R_FRONT_IN = 4.5     # Matching inner front corners (clears PCB/U2/U3/U6 completely)
+R_FRONT_IN = 3.5     # Generous inner front corner (>=0.76 mm clearance around Hall sensor U3!)
 R_BACK_IN = 1.2      # Matching inner back corners
 
-CLEAR_X = 0.40       # Side clearance around PCB per side
-CLEAR_BACK = 1.60    # Extra room behind BT1 (-15.19 -> -16.79) for uneven AA cells + 0.9 mm pull-tab
+CLEAR_X = 0.60       # Smooth slide-in side clearance around PCB per side (zero binding!)
+CLEAR_BACK = 1.31    # Inner back wall at -16.50 mm (1.15 mm AA battery negative cradle + 0.9 mm pull-tab)
 CLEAR_FRONT = 0.80   # Clearance in front of U6/BT1 (+4.82 -> +5.62)
 CLEAR_BOT = 1.20     # Clearance under PCB bottom edge (airflow under SHT4x)
 CLEAR_TOP = 1.45     # Clearance above antenna tip to lid underside
@@ -135,35 +135,40 @@ def build_window_body() -> Part:
             with Locations((sx, -8.0, WALL_BOT + 0.5 * CLEAR_BOT)):
                 Box(5.5, 13.0, CLEAR_BOT)
 
-        # Front-bottom PCB retention lips at far left/right corners
-        for sx in (-14.8, 14.8):
-            with Locations((sx, 2.50, WALL_BOT + 1.6)):
-                Box(2.4, 1.5, 3.2)
+        # --- Sculpted Dual-AA Battery Negative Cradle + Center Pull-Tab Channel ---
+        # A 1.15 mm pad on the inner back wall (Y = -16.50..-15.35, clears BT1 plastic at -15.19)
+        # with two AA battery cylinder negatives (D=15.5 mm at X=+/-7.25 mm) carved into it to cradle
+        # the slightly protruding AA cells and guide vertical insertion dead-straight!
+        cradle_h = (Z_LID_SKIRT_BOT - 1.5) - WALL_BOT  # Z = 2.0 .. 69.4 mm (clears lid skirt at 70.9)
+        cradle_y_front = -15.35                        # 0.16 mm behind BT1 plastic (-15.19)
+        cradle_t = cradle_y_front - INNER_Y_MIN        # 1.15 mm
+        with Locations((0.0, INNER_Y_MIN + 0.5 * cradle_t, WALL_BOT + 0.5 * cradle_h)):
+            Box(INNER_W - 2.4, cradle_t, cradle_h)
 
-        # Vertical front-edge PCB registration rails (Z=27..52 mm, 45-deg self-supporting bottom ramps)
-        # Registers directly on the PCB front edges (Y=+1.75) while staying well inside the R=6.5 mm front curve!
-        rail_z_bot = 27.0
-        rail_z_top = 52.0
-        rail_y_back = 1.75   # 0.24 mm in front of PCB (+1.51)
-        rail_y_front = 3.20  # Safely inside outer R=6.5 mm surface (Y=4.48 at X=-17.225)
-        rail_x_protrusion = 0.95  # X = +/-16.275 .. +/-17.225 (component-free PCB margin)
-        for side_sign in (-1, 1):
-            x_wall = INNER_X_MAX if side_sign > 0 else INNER_X_MIN
-            x_in = x_wall - side_sign * rail_x_protrusion
-            x_start = min(x_wall, x_in)
-            with BuildSketch(Plane.YZ.offset(x_start)):
+        # Carve two AA cylindrical negatives (D=15.5 mm, centered on BT1 springs X=+/-7.25, Y=-8.65 -> back=-16.40)
+        for sx in (-7.25, 7.25):
+            with Locations((sx, -8.65, WALL_BOT + 0.5 * cradle_h)):
+                Cylinder(radius=7.75, height=cradle_h + 1.0, mode=Mode.SUBTRACT)
+
+        # Carve dedicated 6.7 mm wide center channel (X = -3.35..+3.35) for the 6.0 mm pcb_pull_tab
+        with Locations((0.0, INNER_Y_MIN + 0.5 * cradle_t + 0.1, WALL_BOT + 0.5 * cradle_h)):
+            Box(6.7, cradle_t + 0.4, cradle_h + 1.0, mode=Mode.SUBTRACT)
+
+        # Front-bottom PCB retention lips at far left/right corners with 45-deg top lead-in ramp
+        # Catches PCB bottom edge smoothly without obstructing vertical insertion of U3/SW1/Q1!
+        for sx in (-14.8, 14.8):
+            with BuildSketch(Plane.YZ.offset(sx - 1.2)):
                 with BuildLine():
-                    # 45-deg self-supporting bottom ramp so zero supports needed!
-                    ramp = rail_y_front - rail_y_back
                     Polyline(
-                        (rail_y_front, rail_z_bot - ramp),
-                        (rail_y_back, rail_z_bot),
-                        (rail_y_back, rail_z_top),
-                        (rail_y_front, rail_z_top),
+                        (1.80, WALL_BOT),
+                        (3.30, WALL_BOT),
+                        (3.30, WALL_BOT + 3.2),
+                        (2.40, WALL_BOT + 3.2),  # 45-deg lead-in funnel so PCB self-centers!
+                        (1.80, WALL_BOT + 2.3),
                         close=True,
                     )
                 make_face()
-            extrude(amount=rail_x_protrusion)
+            extrude(amount=2.4)
 
         # --- SHT4x Pill-Shaped (Stadium) Ventilation Slots ---
         with BuildSketch(Plane.XY):
@@ -209,37 +214,55 @@ def build_window_body() -> Part:
                 mode=Mode.SUBTRACT,
             )
 
-        # --- SW3 (BTN) Symmetrical Top-Anchored Vertical Rounded Pill Button ---
-        # Anchored at TOP (Z=48.3), pointing DOWN to rounded tip centered on SW3 (Z=36.32).
-        # LED1 (Z=29.70) stays 100% clear & visible below!
-        # A tiny 0.4 mm snap-free micro-bridge at the bottom apex supports the tip during FDM print
-        # (zero slicer supports needed — snaps free cleanly on the very first press!).
-        btn_w = 6.2                        # Tongue width (semicircular bottom tip R = 3.10 mm)
-        btn_gap = 0.55                     # Uniform concentric curved kerf
-        btn_z_anchor = 48.3                # Hinge root above SW3 (L = 12.0 mm lever arm)
-        r_in = 0.5 * btn_w                 # 3.10 mm
-        r_out = r_in + btn_gap             # 3.65 mm
-        z_top_pad = btn_z_anchor + 4.0
-        h_in = z_top_pad - (BTN_Z - r_in)
-        h_out = z_top_pad - (BTN_Z - r_out)
-        zc_in = 0.5 * (z_top_pad + BTN_Z - r_in)
-        zc_out = 0.5 * (z_top_pad + BTN_Z - r_out)
+        # --- SW3 (BTN) Symmetrical Top-Anchored Vertical Button with 45-deg Self-Supporting Tip ---
+        # Anchored at TOP (Z=48.3), LED1 (Z=29.70) stays 100% clear below!
+        # Bottom tip uses exact 45-deg slopes (instead of a semicircle) growing from a 1.0 mm
+        # snap-free micro-bridge -> eliminates FDM stair-stepping and overhang droop completely!
+        btn_w = 6.2                        # Tongue width (half-width = 3.10 mm)
+        btn_gap = 0.55                     # Uniform 0.55 mm kerf
+        btn_z_anchor = 48.3                # Hinge root above SW3
+        hw = 0.5 * btn_w                   # 3.10 mm
+        nose_hw = 0.70                     # 1.40 mm flat nose at bottom tip
+        drop_45 = hw - nose_hw             # 2.40 mm vertical drop at exact 45 deg
+        z_tip = BTN_Z - drop_45            # 33.92 mm
+
+        # Outer 45-deg chevron profile offset outward by btn_gap (normal offset = btn_gap * sqrt(2) in Z)
+        g_diag = btn_gap * 1.41421356
+        hw_out = hw + btn_gap
+        z_tip_out = z_tip - btn_gap
 
         with BuildSketch(Plane.XZ.offset(-OUTER_Y_MAX - 0.5)):
-            with Locations((BTN_X, zc_out)):
-                SlotOverall(h_out, btn_w + 2.0 * btn_gap, rotation=90)
-            with Locations((BTN_X, zc_in)):
-                SlotOverall(h_in, btn_w, rotation=90, mode=Mode.SUBTRACT)
-            # Keep top hinge root solid above btn_z_anchor
-            with Locations((BTN_X, btn_z_anchor + 6.0)):
-                Rectangle(btn_w + 4.0, 12.0, mode=Mode.SUBTRACT)
-            # Tiny 1.0 mm wide x 0.4 mm thick sacrificial micro-bridge at bottom apex (zero supports!)
-            with Locations((BTN_X, BTN_Z - r_in - 0.5 * btn_gap)):
-                Rectangle(1.0, btn_gap + 0.4, mode=Mode.SUBTRACT)
+            # Outer chevron-U shape
+            with BuildLine():
+                Polyline(
+                    (BTN_X - hw_out, btn_z_anchor),
+                    (BTN_X + hw_out, btn_z_anchor),
+                    (BTN_X + hw_out, BTN_Z - (g_diag - btn_gap)),
+                    (BTN_X + nose_hw + btn_gap * 0.414, z_tip_out),
+                    (BTN_X - nose_hw - btn_gap * 0.414, z_tip_out),
+                    (BTN_X - hw_out, BTN_Z - (g_diag - btn_gap)),
+                    close=True,
+                )
+            make_face()
+            # Subtract inner tongue (exact 45-deg bottom slopes)
+            with BuildLine(mode=Mode.PRIVATE) as inner_l:
+                Polyline(
+                    (BTN_X - hw, btn_z_anchor + 1.0),
+                    (BTN_X + hw, btn_z_anchor + 1.0),
+                    (BTN_X + hw, BTN_Z),
+                    (BTN_X + nose_hw, z_tip),
+                    (BTN_X - nose_hw, z_tip),
+                    (BTN_X - hw, BTN_Z),
+                    close=True,
+                )
+            make_face(inner_l.edges(), mode=Mode.SUBTRACT)
+            # Tiny 1.0 mm wide snap-free micro-bridge right under the 1.4 mm nose
+            with Locations((BTN_X, z_tip - 0.5 * btn_gap)):
+                Rectangle(1.0, btn_gap + 0.3, mode=Mode.SUBTRACT)
         extrude(amount=WALL_FRONT + 1.5, mode=Mode.SUBTRACT)
 
         # Thin cantilever slightly from 1.6 to 1.15 mm on inside for crisp ~1.2 N click
-        btn_len = btn_z_anchor - (BTN_Z - r_in)
+        btn_len = btn_z_anchor - z_tip
         with Locations((BTN_X, INNER_Y_MAX + 0.225, btn_z_anchor - 0.5 * btn_len)):
             Box(btn_w, 0.45, btn_len, mode=Mode.SUBTRACT)
 
@@ -258,14 +281,11 @@ def build_window_body() -> Part:
             make_face()
         extrude(amount=3.0)
 
-        # Subtle concentric circular tactile dot centered in the rounded bottom tip
-        with Locations(Location((BTN_X, OUTER_Y_MAX, BTN_Z), (-90, 0, 0))):
-            Cone(
-                bottom_radius=1.7,
-                top_radius=1.25,
-                height=0.45,
-                align=(Align.CENTER, Align.CENTER, Align.MIN),
-            )
+        # Crisp 45-deg diamond tactile dot (45-deg bottom edges -> zero stair-stepping!)
+        with BuildSketch(Plane.XZ.offset(-OUTER_Y_MAX)):
+            with Locations((BTN_X, BTN_Z)):
+                Rectangle(2.4, 2.4, rotation=45)
+        extrude(amount=-0.45)
 
         # --- Hall Sensor (U3) Stadium Alignment Grooves (front + side) ---
         with BuildSketch(Plane.XZ.offset(-OUTER_Y_MAX - 0.1)):
@@ -454,19 +474,19 @@ def build_magnet_holder() -> tuple[Part, Part]:
 
 
 def build_pcb_pull_tab() -> Part:
-    """Build slim 1-piece ejector pull-tab for effortless PCB+battery extraction.
+    """Build slim 1-piece centered pull-tab gliding in the 6.7 mm channel between the two AA cells.
 
-    Sits behind BT1 (Y = -16.64..-15.74), hooks 7.5 mm under BT1 bottom (Z = 2.15..3.05),
-    steps forward at Z=69.5 to clear the lid's back skirt, and rises to a finger-grip tab
-    at Z = 74.3 mm (tucked cleanly inside the closed lid).
-    Prints flat on its side (X-face on Z=0) with ZERO supports (2-minute print!).
+    Width 6.0 mm (0.35 mm/side clearance inside the center valley of the dual-AA cradle),
+    hooks 7.5 mm under BT1 bottom (Z = 2.15..3.05), steps forward at Z=67.7 to clear the lid's
+    back skirt, and rises to a finger-grip tab at Z = 74.3 mm (tucked cleanly inside the lid).
+    Prints flat on its side (X-face on Z=0) with ZERO supports!
     """
-    tab_w = 11.0
+    tab_w = 6.0
     tab_t = 0.90
-    y_back = INNER_Y_MIN + 0.15       # -16.64 mm
-    y_upper = INNER_Y_MIN + FDM_FIT + 1.40 + 0.40  # -14.84 mm (clears lid back skirt by 0.40 mm!)
+    y_back = INNER_Y_MIN + 0.10       # -16.40 mm
+    y_upper = INNER_Y_MIN + FDM_FIT + 1.40 + 0.40  # -14.55 mm (clears lid back skirt by 0.40 mm!)
     z_bot = WALL_BOT + 0.15           # 2.15 mm
-    z_step = Z_LID_SKIRT_BOT - 3.20   # 67.70 mm (45-deg step finishes at Z=70.40, cleanly below skirt at 70.90)
+    z_step = Z_LID_SKIRT_BOT - 3.20   # 67.70 mm (45-deg step finishes cleanly below skirt at 70.90)
     z_top = BOX_H - 0.60              # 74.30 mm (0.6 mm clear under lid cap!)
     hook_y_front = -9.0               # Hooks ~7.5 mm under back of BT1 (clear of SHT4x vents)
     hook_h = 0.90                     # Z = 2.15..3.05 mm (0.15 mm clear under BT1 at 3.20)
