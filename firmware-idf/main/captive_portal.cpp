@@ -100,7 +100,7 @@ button.sec{background:#374151;margin-top:6px;padding:8px;font-size:.85rem}
   <div class="row"><input id="en_lux" type="checkbox" checked><label for="en_lux">Abilita Sensore Luminosità</label></div>
   <div class="row"><input id="en_th" type="checkbox" checked><label for="en_th">Abilita Sensore Temperatura/Umidità</label></div>
   <div class="row"><input id="en_shock" type="checkbox" checked><label for="en_shock">Abilita Sensore Urto/Vibrazione (LIS2DW12)</label></div>
-  <label>Soglia Urto (mg, 100–3900)</label><input id="shock_mg" type="number" value="350" min="100" max="3900" step="10">
+  <label>Soglia Urto (mg, 30–3900)</label><input id="shock_mg" type="number" value="350" min="30" max="3900" step="10">
 </div>
 <div class="card">
   <div class="ctitle">Nodo</div>
@@ -360,7 +360,7 @@ esp_err_t handle_save(httpd_req_t *req) {
     cfg.enable_door     = doc["enable_door"] | true;
     cfg.enable_shock    = doc["enable_shock"] | true;
     const uint16_t raw_shock_mg = doc["shock_ths_mg"] | static_cast<uint16_t>(350);
-    cfg.shock_ths_mg    = std::clamp<uint16_t>(raw_shock_mg, 100U, 3900U);
+    cfg.shock_ths_mg    = std::clamp<uint16_t>(raw_shock_mg, 30U, 3900U);
 
     if (node_config::save(cfg) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "NVS save failed");

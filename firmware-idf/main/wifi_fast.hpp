@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include "esp_err.h"
 
@@ -49,8 +50,9 @@ void clear_discovery_sent();
 
 // Outage backoff state (covers both Wi-Fi and MQTT broker failures).
 void reset_backoff();
-uint32_t record_cycle_result(bool ok, bool used_cached_ip, FailReason reason);
-std::string_view consume_last_fail_reason();
+uint32_t record_cycle_result(bool ok, bool used_cached_ip, FailReason reason, uint32_t attempt_ms);
+std::string format_last_fail();
+void clear_last_fail();
 uint32_t compute_backoff_sleep_sec(uint32_t base_sec, uint32_t consecutive_fails);
 
 // Cleanly disconnect and stop Wi-Fi before deep sleep.

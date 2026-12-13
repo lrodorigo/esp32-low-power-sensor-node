@@ -18,7 +18,7 @@ struct SensorSpec {
     std::string_view entity_cat; // empty for primary sensors, "diagnostic" for RSSI/wake
 };
 
-constexpr std::array<SensorSpec, 8> kSensors{{
+constexpr std::array<SensorSpec, 9> kSensors{{
     {"temp",        "Temperature",     "temperature",     "°C",  "{{ value_json.temp }}",        ""},
     {"hum",         "Humidity",        "humidity",        "%",   "{{ value_json.hum }}",         ""},
     {"lux",         "Illuminance",     "illuminance",     "lx",  "{{ value_json.lux }}",         ""},
@@ -27,6 +27,7 @@ constexpr std::array<SensorSpec, 8> kSensors{{
     {"rssi",        "Wi-Fi RSSI",      "signal_strength", "dBm", "{{ value_json.rssi }}",        "diagnostic"},
     {"wake_ms",     "Last Wake Time",  "duration",        "ms",  "{{ value_json.wake_ms }}",     "diagnostic"},
     {"wake_reason", "Wake Reason",     "",                "",    "{{ value_json.wake_reason }}", "diagnostic"},
+    {"last_fail",   "Last Failure",    "",                "",    "{{ value_json.last_fail }}",   "diagnostic"},
 }};
 
 void fill_device_info(JsonObject dev,
@@ -134,7 +135,7 @@ bool publish_all(mqtt_mini::Session &mqtt,
         doc["stat_t"]       = state_topic;
         doc["val_tpl"]      = "{{ value_json.shock_ths }}";
         doc["cmd_t"]        = shock_ths_cmd_topic;
-        doc["min"]          = 100;
+        doc["min"]          = 30;
         doc["max"]          = 3900;
         doc["step"]         = 10;
         doc["unit_of_meas"] = "mg";

@@ -136,7 +136,7 @@ const Config &load() {
             s_rtc.cfg.enable_shock = (en_shock != 0);
         }
         uint16_t shock_mg = 350;
-        if (nvs_get_u16(nvs.get(), kNvsShockMgKey, &shock_mg) == ESP_OK && shock_mg >= 100 && shock_mg <= 3900) {
+        if (nvs_get_u16(nvs.get(), kNvsShockMgKey, &shock_mg) == ESP_OK && shock_mg >= 30 && shock_mg <= 3900) {
             s_rtc.cfg.shock_ths_mg = shock_mg;
         }
     }
@@ -153,7 +153,7 @@ esp_err_t save(const Config &cfg) {
     copy.configured = (copy.wifi_ssid[0] != '\0');
     if (copy.mqtt_port == 0) copy.mqtt_port = 1883;
     if (copy.sleep_sec < 5) copy.sleep_sec = 5;
-    if (copy.shock_ths_mg < 100) copy.shock_ths_mg = 100;
+    if (copy.shock_ths_mg < 30) copy.shock_ths_mg = 30;
     if (copy.shock_ths_mg > 3900) copy.shock_ths_mg = 3900;
     if (copy.topic_prefix[0] == '\0') copy_str(copy.topic_prefix, "esp32c6");
 

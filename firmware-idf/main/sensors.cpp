@@ -71,11 +71,13 @@ bool configure_lis2dw12_registers(i2c_master_dev_handle_t lis, bool enable, uint
 
     ESP_LOGI(kTag, "LIS2DW12 WHO_AM_I=0x%02X (expected 0x%02X)", *who, kLisExpectedWhoAmI);
     if (enable) {
-        // 50 Hz LP Mode 1 (~3 uA), HPF enabled (FDS=1), unlatched active-HIGH INT1 (20 ms pulse).
-        // EXT1 hardware on ESP32-C6 reacts in ~10 us and latches wakeup status internally,
-        // while LIR=0 ensures GPIO5 always returns LOW automatically (zero risk of stuck-HIGH).
+        // 50 Hz Low-Power Mode, HPF enabled (FDS=1), unlatched active-HIGH INT1 (20 ms pulse).
+        // Below 100 mg automatically enables LP Mode 2 (14-bit) + LOW_NOISE (~6.5 uA vs ~3 uA)
+        // to halve RMS noise (~2.4 mg vs ~4.5 mg) and avoid false triggers at 30-90 mg.
         const bool use_4g = (shock_ths_mg > 1900U);
-        const uint8_t ctrl6 = use_4g ? 0x18U : 0x08U; // FS=+/-4g or +/-2g, FDS=1
+        const bool ultra_sens = (shock_ths_mg < 100U);
+        const uint8_t ctrl1 = ultra_sens ? 0x41U : 0x40U; // 50 Hz LP Mode 2 (14-bit) vs LP Mode 1 (12-bit)
+        const uint8_t ctrl6 = static_cast<uint8_t>((use_4g ? 0x18U : 0x08U) | (ultra_sens ? 0x04U : 0x00U));
         const float lsb_mg = use_4g ? 62.5f : 31.25f;
         const int steps = static_cast<int>(std::round(static_cast<float>(shock_ths_mg) / lsb_mg));
         const uint8_t ths_reg = static_cast<uint8_t>(std::clamp(steps, 1, 63));
@@ -83,12 +85,12 @@ bool configure_lis2dw12_registers(i2c_master_dev_handle_t lis, bool enable, uint
         bool ok = true;
         ok &= lis_write(lis, kLisRegCtrl7, 0x00U);     // Disable interrupts while configuring
         ok &= lis_write(lis, kLisRegCtrl2, 0x04U);     // IF_ADD_INC=1
-        ok &= lis_write(lis, kLisRegCtrl6, ctrl6);     // FS + HPF (FDS=1)
+        ok &= lis_write(lis, kLisRegCtrl6, ctrl6);     // FS + HPF (FDS=1) + optional LOW_NOISE
         ok &= lis_write(lis, kLisRegWakeUpThs, ths_reg);
         ok &= lis_write(lis, kLisRegWakeUpDur, 0x00U); // Single-sample shock
         ok &= lis_write(lis, kLisRegCtrl3, 0x00U);     // LIR=0 (pulsed), active-HIGH, push-pull
         ok &= lis_write(lis, kLisRegCtrl4Int1, 0x20U); // INT1_WU=1 -> GPIO5
-        ok &= lis_write(lis, kLisRegCtrl1, 0x40U);     // 50 Hz, Low-Power Mode 1
+        ok &= lis_write(lis, kLisRegCtrl1, ctrl1);     // 50 Hz LP1 or LP2
         ok &= lis_write(lis, kLisRegCtrl7, 0x20U);     // INTERRUPTS_ENABLE=1
         return ok;
     }

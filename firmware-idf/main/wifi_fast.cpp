@@ -27,11 +27,11 @@ namespace wifi_fast {
 namespace {
 
 constexpr const char *kTag = "wifi_fast";
-constexpr uint32_t kRtcCacheMagic         = 0xC6FA5704UL;
+constexpr uint32_t kRtcCacheMagic         = 0xC6FA5705UL;
 constexpr uint32_t kFallbackLeaseRenewSec = 3600U;
 constexpr uint32_t kFastConnectTimeoutMs  = 700U;
-constexpr uint32_t kFallbackTimeoutMs     = 3500U;
-constexpr uint32_t kColdBootTimeoutMs     = 8000U;
+constexpr uint32_t kFallbackTimeoutMs     = 4000U;
+constexpr uint32_t kDhcpTimeoutMs         = 9000U;
 constexpr int8_t   kMinRssiDbm            = -85;
 constexpr EventBits_t kBitStaConnected    = BIT0;
 constexpr EventBits_t kBitGotIp           = BIT1;
@@ -45,6 +45,8 @@ struct RtcCache {
     uint32_t consecutive_fails;
     bool discovery_sent;
     FailReason last_fail_reason;
+    uint32_t last_fail_count;
+    uint32_t last_fail_ms;
 
     bool has_ap;
     MacAddr bssid;
@@ -272,8 +274,11 @@ esp_err_t connect(std::string_view ssid, std::string_view password,
     ESP_ERROR_CHECK(esp_wifi_start());
 
     // Always wait for kBitGotIp: with DHCP stopped, esp_netif emits it locally once link is up.
-    const uint32_t timeout_ms = use_cached_ap ? kFastConnectTimeoutMs
-                                              : (stats.is_warm_boot ? kFallbackTimeoutMs : kColdBootTimeoutMs);
+    // When DHCP is required (!s_using_cached_ip, e.g. cold boot or T1 renewal), allow kDhcpTimeoutMs
+    // even when using cached BSSID/channel so slow router DHCP never times out prematurely.
+    const uint32_t timeout_ms = !s_using_cached_ip
+                                    ? kDhcpTimeoutMs
+                                    : (use_cached_ap ? kFastConnectTimeoutMs : kFallbackTimeoutMs);
     EventBits_t got = xEventGroupWaitBits(s_ev, kBitGotIp | kBitStaFail, pdFALSE, pdFALSE,
                                           pdMS_TO_TICKS(timeout_ms));
 
@@ -294,8 +299,9 @@ esp_err_t connect(std::string_view ssid, std::string_view password,
         s_suppress_events = false;
         ESP_ERROR_CHECK(esp_wifi_start());
 
+        const uint32_t fb_timeout_ms = s_using_cached_ip ? kFallbackTimeoutMs : kDhcpTimeoutMs;
         got = xEventGroupWaitBits(s_ev, kBitGotIp | kBitStaFail, pdFALSE, pdFALSE,
-                                  pdMS_TO_TICKS(kFallbackTimeoutMs));
+                                  pdMS_TO_TICKS(fb_timeout_ms));
     }
 
     if (!(got & kBitGotIp)) {
@@ -385,7 +391,7 @@ void reset_backoff() {
     s_rtc.consecutive_fails = 0;
 }
 
-uint32_t record_cycle_result(bool ok, bool used_cached_ip, FailReason reason) {
+uint32_t record_cycle_result(bool ok, bool used_cached_ip, FailReason reason, uint32_t attempt_ms) {
     ensure_rtc_init();
     if (ok) {
         s_rtc.consecutive_fails = 0;
@@ -393,6 +399,8 @@ uint32_t record_cycle_result(bool ok, bool used_cached_ip, FailReason reason) {
     }
     ++s_rtc.consecutive_fails;
     s_rtc.last_fail_reason = reason;
+    s_rtc.last_fail_count = s_rtc.consecutive_fails;
+    s_rtc.last_fail_ms = attempt_ms;
     // Only invalidate IP/ARP cache after 2 consecutive failures so a transient broker restart
     // doesn't trigger an unnecessary DHCP cycle.
     if (used_cached_ip && s_rtc.consecutive_fails >= 2) {
@@ -401,16 +409,32 @@ uint32_t record_cycle_result(bool ok, bool used_cached_ip, FailReason reason) {
     return s_rtc.consecutive_fails;
 }
 
-std::string_view consume_last_fail_reason() {
+std::string format_last_fail() {
     ensure_rtc_init();
-    const FailReason r = s_rtc.last_fail_reason;
-    s_rtc.last_fail_reason = FailReason::None;
-    switch (r) {
-        case FailReason::WifiTimeout: return "wifi";
-        case FailReason::WifiLowRssi: return "rssi";
-        case FailReason::MqttError:   return "mqtt";
-        default:                      return "none";
+    if (s_rtc.last_fail_reason == FailReason::None) {
+        return "none";
     }
+    std::string_view tag = "err";
+    switch (s_rtc.last_fail_reason) {
+        case FailReason::WifiTimeout: tag = "wifi"; break;
+        case FailReason::WifiLowRssi: tag = "rssi"; break;
+        case FailReason::MqttError:   tag = "mqtt"; break;
+        default: break;
+    }
+    std::string out(tag);
+    out += " x";
+    out += std::to_string(s_rtc.last_fail_count);
+    out += " (";
+    out += std::to_string(s_rtc.last_fail_ms);
+    out += "ms)";
+    return out;
+}
+
+void clear_last_fail() {
+    ensure_rtc_init();
+    s_rtc.last_fail_reason = FailReason::None;
+    s_rtc.last_fail_count = 0;
+    s_rtc.last_fail_ms = 0;
 }
 
 uint32_t compute_backoff_sleep_sec(uint32_t base_sec, uint32_t consecutive_fails) {

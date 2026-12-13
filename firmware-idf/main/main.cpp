@@ -187,7 +187,7 @@ std::string process_retained_commands(mqtt_mini::Session &mqtt,
             char *end = nullptr;
             const long raw = std::strtol(msg.payload.c_str(), &end, 10);
             if (end != msg.payload.c_str() && raw > 0) {
-                const uint16_t clamped = static_cast<uint16_t>(std::clamp<long>(raw, 100L, 3900L));
+                const uint16_t clamped = static_cast<uint16_t>(std::clamp<long>(raw, 30L, 3900L));
                 if (clamped != cfg.shock_ths_mg) {
                     node_config::Config updated = cfg;
                     updated.shock_ths_mg = clamped;
@@ -347,7 +347,7 @@ extern "C" void app_main(void) {
     int64_t tx_ms = 0;
     bool tx_ok = false;
     std::string pending_ota_url;
-    const std::string_view prev_fail = wifi_fast::consume_last_fail_reason();
+    const std::string prev_fail = wifi_fast::format_last_fail();
 
     if (wifi_err == ESP_OK && cfg.mqtt_enabled) {
         const int64_t t_tx0 = esp_timer_get_time();
@@ -397,9 +397,10 @@ extern "C" void app_main(void) {
 
     const bool cycle_ok = (wifi_err == ESP_OK) && (!cfg.mqtt_enabled || tx_ok);
 
-    // Confirm OTA image only after a verified Wi-Fi + MQTT cycle; otherwise bootloader rolls back.
+    // Confirm OTA image and clear persisted failure diagnostics only after a verified cycle.
     if (cycle_ok) {
         ota_pull::confirm_running_app();
+        wifi_fast::clear_last_fail();
     }
 
     // Execute Pull OTA if requested before tearing down Wi-Fi.
@@ -414,7 +415,8 @@ extern "C" void app_main(void) {
     const wifi_fast::FailReason fail_reason =
         cycle_ok ? wifi_fast::FailReason::None
                  : (wifi_err != ESP_OK ? wstats.fail_reason : wifi_fast::FailReason::MqttError);
-    const uint32_t fails = wifi_fast::record_cycle_result(cycle_ok, wstats.used_cached_ip, fail_reason);
+    const uint32_t attempt_ms = static_cast<uint32_t>((esp_timer_get_time() - t_app_start) / 1000);
+    const uint32_t fails = wifi_fast::record_cycle_result(cycle_ok, wstats.used_cached_ip, fail_reason, attempt_ms);
     const uint32_t sleep_sec = wifi_fast::compute_backoff_sleep_sec(cfg.sleep_sec, fails);
 
     // Flash LED on TX success: stays lit during wifi_fast::stop() (~10-15 ms) -> ~0 ms extra CPU time.
