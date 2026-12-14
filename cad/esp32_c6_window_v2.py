@@ -130,24 +130,25 @@ def build_window_body() -> Part:
             )
         extrude(amount=BOX_H - WALL_BOT + 1.0, mode=Mode.SUBTRACT)
 
-        # Bottom support pads under BT1 left/right corners (keep center open for SHT4x airflow)
+        # Bottom support pads under BT1 left/right corners raised to Z=3.50 mm (BT1 bottom is at 3.55 mm)
+        # Prevents the 0.35 mm vertical sag that caused Z rattle!
+        pad_h = 1.50  # Z = 2.00 .. 3.50 mm (0.05 mm nominal clearance to BT1 at 3.55 mm)
         for sx in (-12.5, 12.5):
-            with Locations((sx, -8.0, WALL_BOT + 0.5 * CLEAR_BOT)):
-                Box(5.5, 13.0, CLEAR_BOT)
+            with Locations((sx, -8.0, WALL_BOT + 0.5 * pad_h)):
+                Box(5.5, 13.0, pad_h)
 
         # --- Sculpted Dual-AA Battery Negative Cradle + Center Pull-Tab Channel ---
-        # A 1.15 mm pad on the inner back wall (Y = -16.50..-15.35, clears BT1 plastic at -15.19)
-        # with two AA battery cylinder negatives (D=15.5 mm at X=+/-7.25 mm) carved into it to cradle
-        # the slightly protruding AA cells and guide vertical insertion dead-straight!
+        # Front face at Y=-15.22 mm (0.03 mm nominal clearance to BT1 plastic at -15.19) to eliminate Y rattle,
+        # while the two AA cylinder negatives carve back to -16.35 mm for slightly protruding AA cells!
         cradle_h = (Z_LID_SKIRT_BOT - 1.5) - WALL_BOT  # Z = 2.0 .. 69.4 mm (clears lid skirt at 70.9)
-        cradle_y_front = -15.35                        # 0.16 mm behind BT1 plastic (-15.19)
-        cradle_t = cradle_y_front - INNER_Y_MIN        # 1.15 mm
+        cradle_y_front = -15.22                        # Snug backing for BT1 plastic (-15.19)
+        cradle_t = cradle_y_front - INNER_Y_MIN        # 1.28 mm
         with Locations((0.0, INNER_Y_MIN + 0.5 * cradle_t, WALL_BOT + 0.5 * cradle_h)):
             Box(INNER_W - 2.4, cradle_t, cradle_h)
 
-        # Carve two AA cylindrical negatives (D=15.5 mm, centered on BT1 springs X=+/-7.25, Y=-8.65 -> back=-16.40)
+        # Carve two AA cylindrical negatives (D=15.5 mm, centered on BT1 springs X=+/-7.25, Y=-8.60 -> back=-16.35)
         for sx in (-7.25, 7.25):
-            with Locations((sx, -8.65, WALL_BOT + 0.5 * cradle_h)):
+            with Locations((sx, -8.60, WALL_BOT + 0.5 * cradle_h)):
                 Cylinder(radius=7.75, height=cradle_h + 1.0, mode=Mode.SUBTRACT)
 
         # Carve dedicated 6.7 mm wide center channel (X = -3.35..+3.35) for the 6.0 mm pcb_pull_tab
@@ -155,16 +156,16 @@ def build_window_body() -> Part:
             Box(6.7, cradle_t + 0.4, cradle_h + 1.0, mode=Mode.SUBTRACT)
 
         # Front-bottom PCB retention lips at far left/right corners with 45-deg top lead-in ramp
-        # Catches PCB bottom edge smoothly without obstructing vertical insertion of U3/SW1/Q1!
+        # Tightened to Y=+1.58 mm (0.07 mm nominal gap to PCB at +1.51) -> eliminates Y rattle at bottom!
         for sx in (-14.8, 14.8):
             with BuildSketch(Plane.YZ.offset(sx - 1.2)):
                 with BuildLine():
                     Polyline(
-                        (1.80, WALL_BOT),
-                        (3.30, WALL_BOT),
-                        (3.30, WALL_BOT + 3.2),
-                        (2.40, WALL_BOT + 3.2),  # 45-deg lead-in funnel so PCB self-centers!
-                        (1.80, WALL_BOT + 2.3),
+                        (1.58, WALL_BOT),
+                        (3.20, WALL_BOT),
+                        (3.20, WALL_BOT + 3.4),
+                        (2.40, WALL_BOT + 3.4),  # 45-deg lead-in funnel so PCB self-centers!
+                        (1.58, WALL_BOT + 2.58),
                         close=True,
                     )
                 make_face()
@@ -376,17 +377,19 @@ def build_window_lid() -> Part:
             )
         extrude(amount=-(LID_SKIRT_H + 0.5), mode=Mode.SUBTRACT)
 
-        # Two PCB top-edge hold-down fingers + front retention lip
-        finger_z_bot = Z_PCB_TOP + 0.30
+        # Two PCB top-edge hold-down fingers + tight front retention lip (snug in Z and Y!)
+        # Z=63.45 mm (0.05 mm nominal gap to PCB top at 63.40 -> zero vertical rattle!)
+        # Front lip at Y=1.58..2.98 mm (0.07 mm nominal gap to PCB at +1.51 -> zero Y rattle!)
+        finger_z_bot = Z_PCB_TOP + 0.05   # 63.45 mm
         finger_z_top = BOX_H + 0.60
         finger_h = finger_z_top - finger_z_bot
-        lip_z_bot = Z_PCB_TOP - 1.20
+        lip_z_bot = Z_PCB_TOP - 1.20      # 62.20 mm (clears R4/C11 at 61.85)
         lip_h = finger_z_top - lip_z_bot
         for sx in (-13.5, 13.5):
             with Locations((sx, 0.75, finger_z_bot + 0.5 * finger_h)):
                 Box(3.0, 2.2, finger_h)
-            with Locations((sx, 2.45, lip_z_bot + 0.5 * lip_h)):
-                Box(3.0, 1.3, lip_h)
+            with Locations((sx, 2.28, lip_z_bot + 0.5 * lip_h)):
+                Box(3.0, 1.4, lip_h)
 
         # Sleek pill-shaped top chimney vents
         with BuildSketch(Plane.XY.offset(BOX_H - 0.5)):
@@ -485,7 +488,7 @@ def build_pcb_pull_tab() -> Part:
     tab_t = 0.90
     y_back = INNER_Y_MIN + 0.10       # -16.40 mm
     y_upper = INNER_Y_MIN + FDM_FIT + 1.40 + 0.40  # -14.55 mm (clears lid back skirt by 0.40 mm!)
-    z_bot = WALL_BOT + 0.15           # 2.15 mm
+    z_bot = WALL_BOT + 0.45           # 2.45 mm (hook top at 3.35 mm, 0.20 mm under BT1 at 3.55 mm)
     z_step = Z_LID_SKIRT_BOT - 3.20   # 67.70 mm (45-deg step finishes cleanly below skirt at 70.90)
     z_top = BOX_H - 0.60              # 74.30 mm (0.6 mm clear under lid cap!)
     hook_y_front = -9.0               # Hooks ~7.5 mm under back of BT1 (clear of SHT4x vents)
