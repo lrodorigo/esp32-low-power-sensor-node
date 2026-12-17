@@ -18,7 +18,7 @@ struct SensorSpec {
     std::string_view entity_cat; // empty for primary sensors, "diagnostic" for RSSI/wake
 };
 
-constexpr std::array<SensorSpec, 12> kSensors{{
+constexpr std::array<SensorSpec, 13> kSensors{{
     {"temp",        "Temperature",     "temperature",     "°C",  "{{ value_json.temp }}",        ""},
     {"hum",         "Humidity",        "humidity",        "%",   "{{ value_json.hum }}",         ""},
     {"lux",         "Illuminance",     "illuminance",     "lx",  "{{ value_json.lux }}",         ""},
@@ -28,6 +28,7 @@ constexpr std::array<SensorSpec, 12> kSensors{{
     {"wake_ms",     "Last Wake Time",  "duration",        "ms",  "{{ value_json.wake_ms }}",     "diagnostic"},
     {"wake_reason", "Wake Reason",     "",                "",    "{{ value_json.wake_reason }}", "diagnostic"},
     {"last_fail",   "Last Failure",    "",                "",    "{{ value_json.last_fail }}",   "diagnostic"},
+    {"last_seen",   "Last Seen",       "timestamp",       "",    "{{ now().isoformat() }}",      "diagnostic"},
     {"t_std",       "Temp Std Dev",    "",                "°C",  "{{ value_json.t_std }}",       "diagnostic"},
     {"rh_std",      "Hum Std Dev",     "",                "%",   "{{ value_json.rh_std }}",      "diagnostic"},
     {"max_int",     "Max Heartbeat",   "duration",        "s",   "{{ value_json.max_int }}",     "diagnostic"},
@@ -103,6 +104,9 @@ bool publish_all(mqtt_mini::Session &mqtt,
                  std::string_view state_topic,
                  std::string_view ota_cmd_topic,
                  std::string_view shock_ths_cmd_topic,
+                 std::string_view tilt_ths_cmd_topic,
+                 std::string_view cal_rest_cmd_topic,
+                 std::string_view cal_vasistas_cmd_topic,
                  std::string_view latest_fw_topic) {
     bool all_ok = true;
 
@@ -135,7 +139,7 @@ bool publish_all(mqtt_mini::Session &mqtt,
         doc["name"]    = "Hall Sensor";
         doc["uniq_id"] = std::string(node_id) + "_hall";
         doc["stat_t"]  = state_topic;
-        doc["val_tpl"] = "{{ 'OFF' if value_json.hall else 'ON' }}";
+        doc["val_tpl"] = "{{ 'ON' if value_json.door_open else 'OFF' }}";
         doc["dev_cla"] = "door";
         doc["exp_aft"] = expire_after_sec;
         fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
@@ -181,6 +185,97 @@ bool publish_all(mqtt_mini::Session &mqtt,
     } else {
         all_ok &= clear_config(mqtt, "binary_sensor", node_id, "shock");
         all_ok &= clear_config(mqtt, "number", node_id, "shock_ths");
+    }
+
+    // Vasistas / Tilt entities (only published when tilt is enabled).
+    if (flags.tilt) {
+        {
+            JsonDocument doc;
+            doc["name"]    = "Vasistas";
+            doc["uniq_id"] = std::string(node_id) + "_tilt";
+            doc["stat_t"]  = state_topic;
+            doc["val_tpl"] = "{{ 'ON' if value_json.tilt else 'OFF' }}";
+            doc["dev_cla"] = "window";
+            doc["exp_aft"] = expire_after_sec;
+            fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+            all_ok &= publish_config(mqtt, "binary_sensor", node_id, "tilt", doc);
+        }
+        {
+            JsonDocument doc;
+            doc["name"]         = "Tilt Angle";
+            doc["uniq_id"]      = std::string(node_id) + "_tilt_deg";
+            doc["stat_t"]       = state_topic;
+            doc["val_tpl"]      = "{{ value_json.tilt_deg }}";
+            doc["unit_of_meas"] = "°";
+            doc["stat_cla"]     = "measurement";
+            doc["ent_cat"]      = "diagnostic";
+            doc["exp_aft"]      = expire_after_sec;
+            fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+            all_ok &= publish_config(mqtt, "sensor", node_id, "tilt_deg", doc);
+        }
+        {
+            JsonDocument doc;
+            doc["name"]         = "Tilt Threshold";
+            doc["uniq_id"]      = std::string(node_id) + "_tilt_ths";
+            doc["stat_t"]       = state_topic;
+            doc["val_tpl"]      = "{{ value_json.tilt_ths }}";
+            doc["cmd_t"]        = tilt_ths_cmd_topic;
+            doc["min"]          = 3;
+            doc["max"]          = 45;
+            doc["step"]         = 1;
+            doc["unit_of_meas"] = "°";
+            doc["mode"]         = "box";
+            doc["ret"]          = true;
+            doc["ent_cat"]      = "config";
+            fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+            all_ok &= publish_config(mqtt, "number", node_id, "tilt_ths", doc);
+        }
+        {
+            JsonDocument doc;
+            doc["name"]    = "Calibra Riposo";
+            doc["uniq_id"] = std::string(node_id) + "_cal_rest";
+            doc["cmd_t"]   = cal_rest_cmd_topic;
+            doc["pl_prs"]  = "rest";
+            doc["ret"]     = true;
+            doc["ent_cat"] = "config";
+            fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+            all_ok &= publish_config(mqtt, "button", node_id, "cal_rest", doc);
+        }
+        {
+            JsonDocument doc;
+            doc["name"]    = "Calibra Vasistas";
+            doc["uniq_id"] = std::string(node_id) + "_cal_vasistas";
+            doc["cmd_t"]   = cal_vasistas_cmd_topic;
+            doc["pl_prs"]  = "vasistas";
+            doc["ret"]     = true;
+            doc["ent_cat"] = "config";
+            fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+            all_ok &= publish_config(mqtt, "button", node_id, "cal_vasistas", doc);
+        }
+        all_ok &= clear_config(mqtt, "button", node_id, "cal_pose");
+        all_ok &= clear_config(mqtt, "sensor", node_id, "win_state");
+    } else {
+        all_ok &= clear_config(mqtt, "sensor", node_id, "tilt_deg");
+        all_ok &= clear_config(mqtt, "binary_sensor", node_id, "tilt");
+        all_ok &= clear_config(mqtt, "number", node_id, "tilt_ths");
+        all_ok &= clear_config(mqtt, "button", node_id, "cal_pose");
+        all_ok &= clear_config(mqtt, "button", node_id, "cal_rest");
+        all_ok &= clear_config(mqtt, "button", node_id, "cal_vasistas");
+        all_ok &= clear_config(mqtt, "sensor", node_id, "win_state");
+    }
+
+    // 6D hardware orientation sensor (only published when 6D is enabled).
+    if (flags.sixd) {
+        JsonDocument doc;
+        doc["name"]    = "Orientation 6D";
+        doc["uniq_id"] = std::string(node_id) + "_pose_6d";
+        doc["stat_t"]  = state_topic;
+        doc["val_tpl"] = "{{ value_json.pose_6d }}";
+        doc["exp_aft"] = expire_after_sec;
+        fill_device_info(doc["dev"].to<JsonObject>(), node_id, mac_suffix_upper, friendly_name, fw_version);
+        all_ok &= publish_config(mqtt, "sensor", node_id, "pose_6d", doc);
+    } else {
+        all_ok &= clear_config(mqtt, "sensor", node_id, "pose_6d");
     }
 
     // Diagnostic sensor: fixed T/RH sample interval (only exposed when T/RH is ON and adaptive is OFF).

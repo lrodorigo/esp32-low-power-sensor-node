@@ -20,7 +20,13 @@ constexpr const char *kNvsShockEnKey  = "en_shock";
 constexpr const char *kNvsShockMgKey  = "shock_mg";
 constexpr const char *kNvsAdaptEnKey  = "en_adapt";
 constexpr const char *kNvsMaxIntKey   = "max_int";
-constexpr uint32_t    kRtcMagic       = 0xC6CF6005UL;
+constexpr const char *kNvsTiltEnKey   = "en_tilt";
+constexpr const char *kNvsTiltDegKey  = "tilt_deg";
+constexpr const char *kNvsVasDoorKey  = "vas_door";
+constexpr const char *kNvsSixdEnKey   = "en_6d";
+constexpr const char *kNvsSixdIdxKey  = "sixd_idx";
+constexpr const char *kNvsPoseRefKey  = "pose_ref";
+constexpr uint32_t    kRtcMagic       = 0xC6CF6007UL;
 constexpr uint32_t    kVersion      = 2U;
 
 // Exact v2 blob layout (without trailing extension fields) for seamless OTA NVS compatibility.
@@ -42,6 +48,14 @@ struct ConfigV1 {
     bool led_blink;
 };
 
+struct PoseRefBlob {
+    uint8_t valid;
+    uint8_t pad;
+    int16_t gx_mg;
+    int16_t gy_mg;
+    int16_t gz_mg;
+};
+
 struct RtcConfigBox {
     uint32_t magic;
     Config cfg;
@@ -57,6 +71,15 @@ void init_defaults(Config &cfg) {
     cfg.shock_ths_mg     = 350;
     cfg.adaptive_enabled = true;
     cfg.max_interval_sec = 900;
+    cfg.enable_tilt         = false;
+    cfg.tilt_ths_deg        = 8;
+    cfg.vasistas_opens_door = true;
+    cfg.enable_6d           = false;
+    cfg.sixd_ths_idx     = 2;
+    cfg.has_pose_ref     = false;
+    cfg.ref_gx_mg        = 0;
+    cfg.ref_gy_mg        = 0;
+    cfg.ref_gz_mg        = 1000;
     copy_str(cfg.mqtt_ip, "192.168.1.10");
     copy_str(cfg.topic_prefix, "esp32c6");
 }
@@ -151,6 +174,35 @@ const Config &load() {
         if (nvs_get_u32(nvs.get(), kNvsMaxIntKey, &max_int) == ESP_OK && max_int >= 60 && max_int <= 86400) {
             s_rtc.cfg.max_interval_sec = max_int;
         }
+        uint8_t en_tilt = 0;
+        if (nvs_get_u8(nvs.get(), kNvsTiltEnKey, &en_tilt) == ESP_OK) {
+            s_rtc.cfg.enable_tilt = (en_tilt != 0);
+        }
+        uint8_t tilt_deg = 8;
+        if (nvs_get_u8(nvs.get(), kNvsTiltDegKey, &tilt_deg) == ESP_OK && tilt_deg >= 3 && tilt_deg <= 45) {
+            s_rtc.cfg.tilt_ths_deg = tilt_deg;
+        }
+        uint8_t vas_door = 1;
+        if (nvs_get_u8(nvs.get(), kNvsVasDoorKey, &vas_door) == ESP_OK) {
+            s_rtc.cfg.vasistas_opens_door = (vas_door != 0);
+        }
+        uint8_t en_6d = 0;
+        if (nvs_get_u8(nvs.get(), kNvsSixdEnKey, &en_6d) == ESP_OK) {
+            s_rtc.cfg.enable_6d = (en_6d != 0);
+        }
+        uint8_t sixd_idx = 2;
+        if (nvs_get_u8(nvs.get(), kNvsSixdIdxKey, &sixd_idx) == ESP_OK && sixd_idx <= 3) {
+            s_rtc.cfg.sixd_ths_idx = sixd_idx;
+        }
+        PoseRefBlob pref{};
+        std::size_t psz = sizeof(pref);
+        if (nvs_get_blob(nvs.get(), kNvsPoseRefKey, &pref, &psz) == ESP_OK &&
+            psz == sizeof(pref) && pref.valid == 1) {
+            s_rtc.cfg.has_pose_ref = true;
+            s_rtc.cfg.ref_gx_mg = pref.gx_mg;
+            s_rtc.cfg.ref_gy_mg = pref.gy_mg;
+            s_rtc.cfg.ref_gz_mg = pref.gz_mg;
+        }
     }
 
     s_rtc.magic = kRtcMagic;
@@ -169,6 +221,9 @@ esp_err_t save(const Config &cfg) {
     if (copy.shock_ths_mg > 3900) copy.shock_ths_mg = 3900;
     if (copy.max_interval_sec < 60) copy.max_interval_sec = 60;
     if (copy.max_interval_sec > 86400) copy.max_interval_sec = 86400;
+    if (copy.tilt_ths_deg < 3) copy.tilt_ths_deg = 3;
+    if (copy.tilt_ths_deg > 45) copy.tilt_ths_deg = 45;
+    if (copy.sixd_ths_idx > 3) copy.sixd_ths_idx = 2;
     if (copy.topic_prefix[0] == '\0') copy_str(copy.topic_prefix, "esp32c6");
 
     ScopedNvsHandle nvs(kNvsNamespace, NVS_READWRITE);
@@ -192,6 +247,31 @@ esp_err_t save(const Config &cfg) {
     }
     if (err == ESP_OK) {
         err = nvs_set_u32(nvs.get(), kNvsMaxIntKey, copy.max_interval_sec);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs.get(), kNvsTiltEnKey, copy.enable_tilt ? 1 : 0);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs.get(), kNvsTiltDegKey, copy.tilt_ths_deg);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs.get(), kNvsVasDoorKey, copy.vasistas_opens_door ? 1 : 0);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs.get(), kNvsSixdEnKey, copy.enable_6d ? 1 : 0);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs.get(), kNvsSixdIdxKey, copy.sixd_ths_idx);
+    }
+    if (err == ESP_OK) {
+        const PoseRefBlob pref{
+            copy.has_pose_ref ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0),
+            0,
+            copy.ref_gx_mg,
+            copy.ref_gy_mg,
+            copy.ref_gz_mg,
+        };
+        err = nvs_set_blob(nvs.get(), kNvsPoseRefKey, &pref, sizeof(pref));
     }
     if (err == ESP_OK) {
         err = nvs_commit(nvs.get());

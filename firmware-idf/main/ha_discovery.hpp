@@ -10,6 +10,8 @@ struct EnabledFlags {
     bool lux{true};
     bool door{true};
     bool shock{true};
+    bool tilt{false};
+    bool sixd{false};
     bool adaptive{true};
 };
 
@@ -25,6 +27,9 @@ bool publish_all(mqtt_mini::Session &mqtt,
                  std::string_view state_topic,
                  std::string_view ota_cmd_topic,
                  std::string_view shock_ths_cmd_topic,
+                 std::string_view tilt_ths_cmd_topic,
+                 std::string_view cal_rest_cmd_topic,
+                 std::string_view cal_vasistas_cmd_topic,
                  std::string_view latest_fw_topic);
 
 } // namespace ha_discovery

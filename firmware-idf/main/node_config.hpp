@@ -39,6 +39,17 @@ struct Config {
     uint16_t shock_ths_mg{350};
     bool adaptive_enabled{true};
     uint32_t max_interval_sec{900}; // Max heartbeat interval (15 min default) when adaptive is active
+
+    // LIS2DW12TR pose / tilt / 6D orientation settings (separate NVS keys).
+    bool enable_tilt{false};
+    uint8_t tilt_ths_deg{8};        // Tilt/vasistas trigger threshold (3..45 deg)
+    bool vasistas_opens_door{true}; // If true, vasistas reports door/window OPEN; if false, keeps door CLOSED
+    bool enable_6d{false};
+    uint8_t sixd_ths_idx{2};        // 6D_THS[1:0]: 0=80deg, 1=70deg, 2=60deg, 3=50deg
+    bool has_pose_ref{false};
+    int16_t ref_gx_mg{0};           // Calibrated reference gravity vector (mg)
+    int16_t ref_gy_mg{0};
+    int16_t ref_gz_mg{1000};
 };
 
 // Load configuration: returns RTC-cached copy on warm wake (0 ms, no NVS access),

@@ -55,7 +55,7 @@ h1{font-size:1.2rem;margin:0;letter-spacing:-.01em}
 .ctitle{font-size:.8rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:#9ca3af;margin:0 0 10px}
 label{display:block;font-size:.85rem;color:#d1d5db;margin:10px 0 4px}
 input,select{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #374151;background:#111827;color:#f9fafb;font-size:.95rem}
-input:disabled{opacity:.42;cursor:not-allowed}
+input:disabled,select:disabled{opacity:.42;cursor:not-allowed}
 .dim{opacity:.42}
 .row{display:flex;gap:10px;align-items:center;padding:4px 0}
 .row input[type=checkbox]{width:auto;transform:scale(1.2);accent-color:#10b981}
@@ -106,10 +106,21 @@ button.sec{background:#374151;margin-top:6px;padding:8px;font-size:.85rem}
 </div>
 <div class="card">
   <div class="ctitle">Altri Sensori</div>
-  <div class="row"><input id="en_door" type="checkbox" checked><label for="en_door">Abilita Sensore Porta/Finestra</label></div>
+  <div class="row"><input id="en_door" type="checkbox" checked onchange="syncUi()"><label for="en_door">Abilita Sensore Porta/Finestra</label></div>
   <div class="row"><input id="en_lux" type="checkbox" checked><label for="en_lux">Abilita Sensore Luminosità</label></div>
   <div class="row"><input id="en_shock" type="checkbox" checked onchange="syncUi()"><label for="en_shock">Abilita Sensore Urto/Vibrazione (LIS2DW12)</label></div>
   <label id="shock_lbl">Soglia Urto (mg, 30–3900)</label><input id="shock_mg" type="number" value="350" min="30" max="3900" step="10">
+  <div class="row" style="margin-top:8px"><input id="en_tilt" type="checkbox" onchange="syncUi()"><label for="en_tilt">Abilita Inclinazione / Vasistas (Tilt)</label></div>
+  <label id="tilt_lbl">Soglia Vasistas (gradi, 3–45)</label><input id="tilt_deg" type="number" value="8" min="3" max="45" step="1">
+  <div class="row" id="vas_row" style="margin-top:4px"><input id="vas_door" type="checkbox" checked><label for="vas_door">Riporta finestra aperta su HA se vasistas</label></div>
+  <div class="row" style="margin-top:8px"><input id="en_6d" type="checkbox" onchange="syncUi()"><label for="en_6d">Abilita Orientamento 6D (Wakeup rotazione)</label></div>
+  <label id="sixd_lbl">Soglia 6D</label>
+  <select id="sixd_idx">
+    <option value="0">80°</option>
+    <option value="1">70°</option>
+    <option value="2" selected>60°</option>
+    <option value="3">50°</option>
+  </select>
 </div>
 <div class="card">
   <div class="ctitle">Nodo</div>
@@ -145,6 +156,11 @@ async function loadCfg(){
   document.getElementById('en_th').checked=c.enable_temp_hum!==false;
   document.getElementById('en_shock').checked=c.enable_shock!==false;
   document.getElementById('shock_mg').value=c.shock_ths_mg||350;
+  document.getElementById('en_tilt').checked=!!c.enable_tilt;
+  document.getElementById('tilt_deg').value=c.tilt_ths_deg||8;
+  document.getElementById('vas_door').checked=c.vasistas_opens_door!==false;
+  document.getElementById('en_6d').checked=!!c.enable_6d;
+  document.getElementById('sixd_idx').value=String(c.sixd_ths_idx!==undefined?c.sixd_ths_idx:2);
   syncUi();
 }
 function syncUi(){
@@ -160,6 +176,15 @@ function syncUi(){
   const sh=document.getElementById('en_shock').checked;
   document.getElementById('shock_mg').disabled=!sh;
   document.getElementById('shock_lbl').classList.toggle('dim',!sh);
+  const tl=document.getElementById('en_tilt').checked;
+  const dr=document.getElementById('en_door').checked;
+  document.getElementById('tilt_deg').disabled=!tl;
+  document.getElementById('tilt_lbl').classList.toggle('dim',!tl);
+  document.getElementById('vas_door').disabled=!(tl&&dr);
+  document.getElementById('vas_row').classList.toggle('dim',!(tl&&dr));
+  const s6=document.getElementById('en_6d').checked;
+  document.getElementById('sixd_idx').disabled=!s6;
+  document.getElementById('sixd_lbl').classList.toggle('dim',!s6);
 }
 async function scan(){
   const sel=document.getElementById('nets');
@@ -198,7 +223,12 @@ async function save(){
     enable_lux:document.getElementById('en_lux').checked,
     enable_temp_hum:document.getElementById('en_th').checked,
     enable_shock:document.getElementById('en_shock').checked,
-    shock_ths_mg:parseInt(document.getElementById('shock_mg').value,10)||350
+    shock_ths_mg:parseInt(document.getElementById('shock_mg').value,10)||350,
+    enable_tilt:document.getElementById('en_tilt').checked,
+    tilt_ths_deg:parseInt(document.getElementById('tilt_deg').value,10)||8,
+    vasistas_opens_door:document.getElementById('vas_door').checked,
+    enable_6d:document.getElementById('en_6d').checked,
+    sixd_ths_idx:parseInt(document.getElementById('sixd_idx').value,10)||0
   };
   const r=await fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   msg.textContent=r.ok?'Saved! Rebooting node...':'Save failed.';
@@ -288,9 +318,14 @@ esp_err_t handle_get_config(httpd_req_t *req) {
     doc["shock_ths_mg"]     = c.shock_ths_mg;
     doc["adaptive_enabled"] = c.adaptive_enabled;
     doc["max_interval_sec"] = c.max_interval_sec;
+    doc["enable_tilt"]         = c.enable_tilt;
+    doc["tilt_ths_deg"]        = c.tilt_ths_deg;
+    doc["vasistas_opens_door"] = c.vasistas_opens_door;
+    doc["enable_6d"]           = c.enable_6d;
+    doc["sixd_ths_idx"]     = c.sixd_ths_idx;
 
     std::string out;
-    out.reserve(384);
+    out.reserve(512);
     serializeJson(doc, out);
 
     httpd_resp_set_type(req, "application/json");
@@ -340,7 +375,7 @@ esp_err_t handle_scan(httpd_req_t *req) {
 }
 
 esp_err_t handle_save(httpd_req_t *req) {
-    if (req->content_len <= 0 || req->content_len > 1024) {
+    if (req->content_len <= 0 || req->content_len > 1536) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid body size");
     }
 
@@ -394,6 +429,13 @@ esp_err_t handle_save(httpd_req_t *req) {
     cfg.adaptive_enabled = doc["adaptive_enabled"] | true;
     const uint32_t raw_max_int = doc["max_interval_sec"] | 900U;
     cfg.max_interval_sec = std::clamp<uint32_t>(raw_max_int, 60U, 86400U);
+    cfg.enable_tilt         = doc["enable_tilt"] | false;
+    const uint8_t raw_tilt_deg = doc["tilt_ths_deg"] | static_cast<uint8_t>(8);
+    cfg.tilt_ths_deg        = std::clamp<uint8_t>(raw_tilt_deg, 3U, 45U);
+    cfg.vasistas_opens_door = doc["vasistas_opens_door"] | true;
+    cfg.enable_6d           = doc["enable_6d"] | false;
+    const uint8_t raw_6d_idx = doc["sixd_ths_idx"] | static_cast<uint8_t>(2);
+    cfg.sixd_ths_idx     = (raw_6d_idx <= 3U) ? raw_6d_idx : 2U;
 
     if (node_config::save(cfg) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "NVS save failed");

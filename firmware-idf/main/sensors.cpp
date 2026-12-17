@@ -33,9 +33,12 @@ constexpr uint8_t  kLisRegCtrl2       = 0x21;
 constexpr uint8_t  kLisRegCtrl3       = 0x22;
 constexpr uint8_t  kLisRegCtrl4Int1   = 0x23;
 constexpr uint8_t  kLisRegCtrl6       = 0x25;
+constexpr uint8_t  kLisRegOutXL       = 0x28;
+constexpr uint8_t  kLisRegTapThsX     = 0x30;
 constexpr uint8_t  kLisRegWakeUpThs   = 0x34;
 constexpr uint8_t  kLisRegWakeUpDur   = 0x35;
 constexpr uint8_t  kLisRegWakeUpSrc   = 0x38;
+constexpr uint8_t  kLisRegSixdSrc     = 0x3A;
 constexpr uint8_t  kLisRegAllIntSrc   = 0x3B;
 constexpr uint8_t  kLisRegCtrl7       = 0x3F;
 constexpr uint8_t  kLisExpectedWhoAmI = 0x44;
@@ -65,41 +68,65 @@ std::optional<uint8_t> lis_read(i2c_master_dev_handle_t lis, uint8_t reg) {
     return rx;
 }
 
-bool configure_lis2dw12_registers(i2c_master_dev_handle_t lis, bool enable, uint16_t shock_ths_mg) {
+uint8_t compute_lis_sleep_ctrl6(const EnabledSensors &cfg) {
+    const bool use_4g = cfg.shock && (cfg.shock_ths_mg > 1900U);
+    const bool ultra_sens = cfg.shock && (cfg.shock_ths_mg < 100U);
+    const uint8_t fs_bits = use_4g ? 0x10U : 0x00U;      // +/-4g vs +/-2g
+    const uint8_t fds_bit = cfg.shock ? 0x08U : 0x00U;   // HPF for shock, LPF when shock OFF
+    const uint8_t ln_bit  = ultra_sens ? 0x04U : 0x00U;  // LOW_NOISE for <100 mg
+    return static_cast<uint8_t>(fs_bits | fds_bit | ln_bit);
+}
+
+std::string_view decode_sixd_pose(uint8_t src) {
+    if (src & 0x20U) return "face_up";
+    if (src & 0x10U) return "face_down";
+    if (src & 0x08U) return "top_up";
+    if (src & 0x04U) return "bottom_up";
+    if (src & 0x02U) return "right_up";
+    if (src & 0x01U) return "left_up";
+    return "unknown";
+}
+
+bool configure_lis2dw12_registers(i2c_master_dev_handle_t lis, const EnabledSensors &cfg) {
     const auto who = lis_read(lis, kLisRegWhoAmI);
     if (!who.has_value()) return false;
 
     ESP_LOGI(kTag, "LIS2DW12 WHO_AM_I=0x%02X (expected 0x%02X)", *who, kLisExpectedWhoAmI);
-    if (enable) {
-        // 50 Hz Low-Power Mode, HPF enabled (FDS=1), unlatched active-HIGH INT1 (20 ms pulse).
-        // Below 100 mg automatically enables LP Mode 2 (14-bit) + LOW_NOISE (~6.5 uA vs ~3 uA)
-        // to halve RMS noise (~2.4 mg vs ~4.5 mg) and avoid false triggers at 30-90 mg.
-        const bool use_4g = (shock_ths_mg > 1900U);
-        const bool ultra_sens = (shock_ths_mg < 100U);
+    const bool any_active = cfg.shock || cfg.sixd || cfg.tilt;
+    if (any_active) {
+        const bool use_4g = cfg.shock && (cfg.shock_ths_mg > 1900U);
+        const bool ultra_sens = cfg.shock && (cfg.shock_ths_mg < 100U);
         const uint8_t ctrl1 = ultra_sens ? 0x41U : 0x40U; // 50 Hz LP Mode 2 (14-bit) vs LP Mode 1 (12-bit)
-        const uint8_t ctrl6 = static_cast<uint8_t>((use_4g ? 0x18U : 0x08U) | (ultra_sens ? 0x04U : 0x00U));
+        const uint8_t ctrl6 = compute_lis_sleep_ctrl6(cfg);
         const float lsb_mg = use_4g ? 62.5f : 31.25f;
-        const int steps = static_cast<int>(std::round(static_cast<float>(shock_ths_mg) / lsb_mg));
+        const int steps = static_cast<int>(std::round(static_cast<float>(cfg.shock_ths_mg) / lsb_mg));
         const uint8_t ths_reg = static_cast<uint8_t>(std::clamp(steps, 1, 63));
+        const uint8_t tap_ths_x = static_cast<uint8_t>((cfg.sixd_ths_idx & 0x03U) << 5);
+        const uint8_t ctrl4 = static_cast<uint8_t>((cfg.shock ? 0x20U : 0x00U) | (cfg.sixd ? 0x80U : 0x00U));
+        const uint8_t ctrl7 = static_cast<uint8_t>(
+            ((cfg.shock || cfg.sixd) ? 0x20U : 0x00U) | (cfg.sixd ? 0x01U : 0x00U)); // INT_EN | LPASS_ON6D
 
         bool ok = true;
         ok &= lis_write(lis, kLisRegCtrl7, 0x00U);     // Disable interrupts while configuring
         ok &= lis_write(lis, kLisRegCtrl2, 0x04U);     // IF_ADD_INC=1
-        ok &= lis_write(lis, kLisRegCtrl6, ctrl6);     // FS + HPF (FDS=1) + optional LOW_NOISE
+        ok &= lis_write(lis, kLisRegCtrl6, ctrl6);     // FS + FDS + optional LOW_NOISE
+        ok &= lis_write(lis, kLisRegTapThsX, tap_ths_x); // 6D_THS[1:0]
         ok &= lis_write(lis, kLisRegWakeUpThs, ths_reg);
         ok &= lis_write(lis, kLisRegWakeUpDur, 0x00U); // Single-sample shock
         ok &= lis_write(lis, kLisRegCtrl3, 0x00U);     // LIR=0 (pulsed), active-HIGH, push-pull
-        ok &= lis_write(lis, kLisRegCtrl4Int1, 0x20U); // INT1_WU=1 -> GPIO5
+        ok &= lis_write(lis, kLisRegCtrl4Int1, ctrl4); // INT1_WU and/or INT1_6D -> GPIO5
         ok &= lis_write(lis, kLisRegCtrl1, ctrl1);     // 50 Hz LP1 or LP2
-        ok &= lis_write(lis, kLisRegCtrl7, 0x20U);     // INTERRUPTS_ENABLE=1
+        ok &= lis_write(lis, kLisRegCtrl7, ctrl7);     // INTERRUPTS_ENABLE + LPASS_ON6D
         return ok;
     }
 
-    // Shock disabled: power-down (~50 nA) and clear any previous latch.
+    // All accelerometer features disabled: power-down (~50 nA) and clear any previous latch.
     bool ok = true;
     ok &= lis_write(lis, kLisRegCtrl7, 0x00U);
+    ok &= lis_write(lis, kLisRegCtrl4Int1, 0x00U);
     ok &= lis_write(lis, kLisRegCtrl1, 0x00U);
     (void)lis_read(lis, kLisRegWakeUpSrc);
+    (void)lis_read(lis, kLisRegSixdSrc);
     return ok;
 }
 
@@ -112,7 +139,7 @@ SensorSession::SensorSession(bool is_cold_boot, EnabledSensors enabled)
     if (enabled_.door) {
         in_cfg.pin_bit_mask |= (1ULL << board::kPinHall);
     }
-    if (enabled_.shock) {
+    if (enabled_.shock || enabled_.sixd) {
         in_cfg.pin_bit_mask |= (1ULL << board::kPinAccInt);
     }
     in_cfg.mode = GPIO_MODE_INPUT;
@@ -132,7 +159,8 @@ SensorSession::SensorSession(bool is_cold_boot, EnabledSensors enabled)
     gpio_config(&en_cfg);
     gpio_set_level(board::kPinAdcEn, 0);
 
-    const bool need_i2c = enabled_.temp_hum || enabled_.lux || is_cold_boot;
+    const bool need_lis = is_cold_boot || enabled_.tilt || enabled_.sixd;
+    const bool need_i2c = enabled_.temp_hum || enabled_.lux || need_lis;
     if (need_i2c) {
         i2c_master_bus_config_t bus_cfg{};
         bus_cfg.i2c_port = I2C_NUM_0;
@@ -171,11 +199,20 @@ SensorSession::SensorSession(bool is_cold_boot, EnabledSensors enabled)
                 }
             }
 
-            // Configure LIS2DW12TR once on cold boot (zero I2C traffic on warm wakes with LIR=0).
-            if (is_cold_boot) {
+            // Configure LIS2DW12TR on cold boot, and prepare LPF gravity read in parallel with Wi-Fi when tilt is ON.
+            if (need_lis) {
                 dev_cfg.device_address = board::kAddrLis2dw12;
                 if (i2c_master_bus_add_device(bus_, &dev_cfg, &lis_) == ESP_OK) {
-                    configure_lis2dw12_registers(lis_, enabled_.shock, enabled_.shock_ths_mg);
+                    lis_sleep_ctrl6_ = compute_lis_sleep_ctrl6(enabled_);
+                    if (is_cold_boot) {
+                        configure_lis2dw12_registers(lis_, enabled_);
+                    }
+                    if (enabled_.tilt && enabled_.shock) {
+                        // Temporarily switch CTRL6 FDS=0 (LPF) while Wi-Fi connects (~60 ms = 3 samples at 50 Hz)
+                        // so OUT_X/Y/Z report pure gravity; ~SensorSession() restores FDS=1 before deep sleep.
+                        lis_write_reg(kLisRegCtrl6, static_cast<uint8_t>(lis_sleep_ctrl6_ & ~0x08U));
+                        restore_fds_ = true;
+                    }
                 }
             }
         }
@@ -214,6 +251,10 @@ SensorSession::~SensorSession() {
     gpio_config(&off_cfg);
 
     if (lis_) {
+        if (restore_fds_) {
+            // Restore FDS=1 (HPF) for shock detection before returning to deep sleep.
+            lis_write_reg(kLisRegCtrl6, lis_sleep_ctrl6_);
+        }
         i2c_master_bus_rm_device(lis_);
     }
     if (veml_) {
@@ -298,11 +339,12 @@ void SensorSession::collect(Readings &out) {
     out.hall_active = enabled_.door ? (gpio_get_level(board::kPinHall) == 0) : false;
     out.btn_pressed = (gpio_get_level(board::kPinBtn) == 0);
 
-    // Ensure at least 10 ms have elapsed for SHT4x high-precision conversion (max 8.3 ms).
-    // Use esp_rom_delay_us instead of vTaskDelay(pdMS_TO_TICKS(<10)) which truncates to 0 ticks at 100 Hz!
+    // Ensure conversion is complete before reading: 55 ms for VEML7700, 45 ms for LIS2DW12 LPF settle,
+    // or 10 ms for SHT4x only. Since Wi-Fi runs in parallel (~57-65 ms), extra wait is normally 0 ms.
+    const int64_t min_wait_us = enabled_.lux ? 55'000LL : (restore_fds_ ? 45'000LL : 10'000LL);
     const int64_t elapsed_us = esp_timer_get_time() - trigger_time_us_;
-    if (elapsed_us < 10'000) {
-        esp_rom_delay_us(static_cast<uint32_t>(10'000 - elapsed_us));
+    if (elapsed_us < min_wait_us) {
+        esp_rom_delay_us(static_cast<uint32_t>(min_wait_us - elapsed_us));
     }
 
     out.vbat_v = vbat_v_;
@@ -326,9 +368,34 @@ void SensorSession::collect(Readings &out) {
         }
     }
 
-    if (enabled_.shock && is_cold_boot_ && lis_) {
-        // Clear any startup HPF transient latch after Wi-Fi (HPF has settled by now).
-        (void)lis_read_reg(kLisRegWakeUpSrc);
+    if (lis_) {
+        if (enabled_.sixd) {
+            if (auto src = lis_read_reg(kLisRegSixdSrc); src.has_value()) {
+                out.sixd_triggered = ((*src & 0x40U) != 0);
+                out.pose_6d = decode_sixd_pose(*src);
+            }
+        }
+        if (enabled_.tilt) {
+            std::array<uint8_t, 6> rx{};
+            if (i2c_master_transmit_receive(lis_, &kLisRegOutXL, 1, rx.data(), rx.size(), 50) == ESP_OK) {
+                const int16_t raw_x = static_cast<int16_t>((static_cast<uint16_t>(rx[1]) << 8) | rx[0]);
+                const int16_t raw_y = static_cast<int16_t>((static_cast<uint16_t>(rx[3]) << 8) | rx[2]);
+                const int16_t raw_z = static_cast<int16_t>((static_cast<uint16_t>(rx[5]) << 8) | rx[4]);
+                const float fs_mg = (enabled_.shock && enabled_.shock_ths_mg > 1900U) ? 4000.0f : 2000.0f;
+                const float scale = fs_mg / 32768.0f;
+                out.gx_mg = static_cast<int16_t>(std::round(static_cast<float>(raw_x) * scale));
+                out.gy_mg = static_cast<int16_t>(std::round(static_cast<float>(raw_y) * scale));
+                out.gz_mg = static_cast<int16_t>(std::round(static_cast<float>(raw_z) * scale));
+                out.has_accel = true;
+
+                const int16_t rx_mg = enabled_.has_pose_ref ? enabled_.ref_gx_mg : static_cast<int16_t>(0);
+                const int16_t ry_mg = enabled_.has_pose_ref ? enabled_.ref_gy_mg : static_cast<int16_t>(0);
+                const int16_t rz_mg = enabled_.has_pose_ref ? enabled_.ref_gz_mg : static_cast<int16_t>(1000);
+                const float deg = compute_tilt_deg(out.gx_mg, out.gy_mg, out.gz_mg, rx_mg, ry_mg, rz_mg);
+                out.tilt_deg = deg;
+                out.tilt_active = (deg >= static_cast<float>(enabled_.tilt_ths_deg));
+            }
+        }
     }
 
     out.shock_detected = shock_detected_;
@@ -379,7 +446,22 @@ uint8_t battery_voltage_to_pct(float vbat_v, node_config::BatteryType type) {
     return 0;
 }
 
-bool reconfigure_lis2dw12_shock(bool enable, uint16_t threshold_mg) {
+float compute_tilt_deg(int16_t gx_mg, int16_t gy_mg, int16_t gz_mg,
+                       int16_t rx_mg, int16_t ry_mg, int16_t rz_mg) {
+    const float fx = static_cast<float>(gx_mg);
+    const float fy = static_cast<float>(gy_mg);
+    const float fz = static_cast<float>(gz_mg);
+    const float frx = static_cast<float>(rx_mg);
+    const float fry = static_cast<float>(ry_mg);
+    const float frz = static_cast<float>(rz_mg);
+    const float n1 = std::sqrt(fx * fx + fy * fy + fz * fz);
+    const float n2 = std::sqrt(frx * frx + fry * fry + frz * frz);
+    if (n1 < 100.0f || n2 < 100.0f) return 0.0f;
+    const float cos_a = std::clamp((fx * frx + fy * fry + fz * frz) / (n1 * n2), -1.0f, 1.0f);
+    return std::acos(cos_a) * (180.0f / 3.14159265f);
+}
+
+bool reconfigure_lis2dw12(const EnabledSensors &cfg) {
     i2c_master_bus_config_t bus_cfg{};
     bus_cfg.i2c_port = I2C_NUM_0;
     bus_cfg.sda_io_num = board::kPinI2cSda;
@@ -399,13 +481,116 @@ bool reconfigure_lis2dw12_shock(bool enable, uint16_t threshold_mg) {
     bool ok = false;
     i2c_master_dev_handle_t lis = nullptr;
     if (i2c_master_bus_add_device(bus, &dev_cfg, &lis) == ESP_OK) {
-        ok = configure_lis2dw12_registers(lis, enable, threshold_mg);
+        ok = configure_lis2dw12_registers(lis, cfg);
         (void)lis_read(lis, kLisRegWakeUpSrc);
+        (void)lis_read(lis, kLisRegSixdSrc);
         (void)lis_read(lis, kLisRegAllIntSrc);
         i2c_master_bus_rm_device(lis);
     }
     i2c_del_master_bus(bus);
     return ok;
+}
+
+AccelSample sample_averaged_gravity(const EnabledSensors &restore_cfg, uint32_t duration_ms) {
+    AccelSample out{};
+
+    i2c_master_bus_config_t bus_cfg{};
+    bus_cfg.i2c_port = I2C_NUM_0;
+    bus_cfg.sda_io_num = board::kPinI2cSda;
+    bus_cfg.scl_io_num = board::kPinI2cScl;
+    bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+    bus_cfg.glitch_ignore_cnt = 7;
+    bus_cfg.flags.enable_internal_pullup = false;
+
+    i2c_master_bus_handle_t bus = nullptr;
+    if (i2c_new_master_bus(&bus_cfg, &bus) != ESP_OK) return out;
+
+    i2c_device_config_t dev_cfg{};
+    dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    dev_cfg.scl_speed_hz = board::kI2cFreqHz;
+    dev_cfg.device_address = board::kAddrLis2dw12;
+
+    i2c_master_dev_handle_t lis = nullptr;
+    if (i2c_master_bus_add_device(bus, &dev_cfg, &lis) == ESP_OK) {
+        // Switch temporarily to 50 Hz LP Mode 2 (14-bit), +/-2g, LPF (FDS=0), LOW_NOISE=1.
+        lis_write(lis, kLisRegCtrl7, 0x00U);
+        lis_write(lis, kLisRegCtrl2, 0x04U);
+        lis_write(lis, kLisRegCtrl6, 0x04U); // FS=+/-2g, FDS=0 (LPF), LOW_NOISE=1
+        lis_write(lis, kLisRegCtrl1, 0x41U); // 50 Hz, LP Mode 2 (14-bit)
+
+        // Blink LED during calibration so the user knows not to move the window/device.
+        gpio_config_t led_cfg{};
+        led_cfg.pin_bit_mask = (1ULL << board::kPinLed);
+        led_cfg.mode = GPIO_MODE_OUTPUT;
+        led_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+        led_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        led_cfg.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&led_cfg);
+        gpio_set_level(board::kPinLed, 1);
+
+        // Initial settle (300 ms) to let LPF and any finger tap vibrations die out.
+        vTaskDelay(pdMS_TO_TICKS(300));
+
+        constexpr float kScale2g = 2000.0f / 32768.0f;
+        constexpr float kLpfAlpha = 0.10f; // Exponential LPF (tau ~ 200 ms at 50 Hz)
+        const uint32_t total_steps = std::max<uint32_t>(duration_ms / 20U, 25U);
+        const uint32_t warmup_steps = std::min<uint32_t>(35U, total_steps / 4U); // First ~700 ms LPF warmup
+
+        bool lpf_init = false;
+        float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+        double sum_x = 0.0, sum_y = 0.0, sum_z = 0.0;
+        uint32_t count = 0;
+
+        for (uint32_t i = 0; i < total_steps; ++i) {
+            // Subtle LED pulse every 240 ms (on 40 ms, off 200 ms).
+            gpio_set_level(board::kPinLed, ((i % 12U) < 2U) ? 1 : 0);
+
+            std::array<uint8_t, 6> rx{};
+            if (i2c_master_transmit_receive(lis, &kLisRegOutXL, 1, rx.data(), rx.size(), 50) == ESP_OK) {
+                const int16_t raw_x = static_cast<int16_t>((static_cast<uint16_t>(rx[1]) << 8) | rx[0]);
+                const int16_t raw_y = static_cast<int16_t>((static_cast<uint16_t>(rx[3]) << 8) | rx[2]);
+                const int16_t raw_z = static_cast<int16_t>((static_cast<uint16_t>(rx[5]) << 8) | rx[4]);
+                const float mx = static_cast<float>(raw_x) * kScale2g;
+                const float my = static_cast<float>(raw_y) * kScale2g;
+                const float mz = static_cast<float>(raw_z) * kScale2g;
+                if (!lpf_init) {
+                    fx = mx; fy = my; fz = mz;
+                    lpf_init = true;
+                } else {
+                    fx = (1.0f - kLpfAlpha) * fx + kLpfAlpha * mx;
+                    fy = (1.0f - kLpfAlpha) * fy + kLpfAlpha * my;
+                    fz = (1.0f - kLpfAlpha) * fz + kLpfAlpha * mz;
+                }
+                if (i >= warmup_steps) {
+                    sum_x += fx;
+                    sum_y += fy;
+                    sum_z += fz;
+                    ++count;
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+
+        gpio_set_level(board::kPinLed, 0);
+        led_cfg.mode = GPIO_MODE_DISABLE;
+        gpio_config(&led_cfg);
+
+        if (count > 0) {
+            out.gx_mg = static_cast<int16_t>(std::round(sum_x / static_cast<double>(count)));
+            out.gy_mg = static_cast<int16_t>(std::round(sum_y / static_cast<double>(count)));
+            out.gz_mg = static_cast<int16_t>(std::round(sum_z / static_cast<double>(count)));
+            out.valid = true;
+        }
+
+        // Restore normal sleep/interrupt LIS2DW12TR configuration.
+        configure_lis2dw12_registers(lis, restore_cfg);
+        (void)lis_read(lis, kLisRegWakeUpSrc);
+        (void)lis_read(lis, kLisRegSixdSrc);
+        (void)lis_read(lis, kLisRegAllIntSrc);
+        i2c_master_bus_rm_device(lis);
+    }
+    i2c_del_master_bus(bus);
+    return out;
 }
 
 TempHumSample sample_sht4x_only() {

@@ -39,6 +39,20 @@ constexpr uint32_t kAdaptiveBaseSampleS  = 30U;
 RTC_DATA_ATTR uint32_t s_last_run_ms = 0;
 RTC_DATA_ATTR bool     s_has_last_run = false;
 
+// Last known 6D orientation face (encoded as 1..6, 0=unknown) persisted across deep sleep
+// so we can reliably distinguish a 6D orientation wakeup from a shock wakeup even with LIR=0.
+RTC_DATA_ATTR uint8_t  s_last_pose_6d = 0;
+
+uint8_t encode_pose_6d(std::string_view pose) {
+    if (pose == "face_up")   return 1;
+    if (pose == "face_down") return 2;
+    if (pose == "top_up")    return 3;
+    if (pose == "bottom_up") return 4;
+    if (pose == "right_up")  return 5;
+    if (pose == "left_up")   return 6;
+    return 0;
+}
+
 void led_set_disabled() {
     gpio_set_level(board::kPinLed, 0);
     gpio_config_t off{};
@@ -77,9 +91,12 @@ struct NodeIdentity {
     std::string node_id;             // e.g. "esp32c6_2de8f4" (client_id + HA unique_id prefix)
     std::string state_topic;         // e.g. "esp32c6/2de8f4/state"
     std::string cmd_wildcard;        // e.g. "esp32c6/2de8f4/cmd/#"
-    std::string ota_cmd_topic;       // e.g. "esp32c6/2de8f4/cmd/ota"
-    std::string shock_ths_cmd_topic; // e.g. "esp32c6/2de8f4/cmd/shock_ths"
-    std::string latest_fw_topic;     // e.g. "esp32c6/firmware/latest"
+    std::string ota_cmd_topic;          // e.g. "esp32c6/2de8f4/cmd/ota"
+    std::string shock_ths_cmd_topic;    // e.g. "esp32c6/2de8f4/cmd/shock_ths"
+    std::string tilt_ths_cmd_topic;     // e.g. "esp32c6/2de8f4/cmd/tilt_ths"
+    std::string cal_rest_cmd_topic;     // e.g. "esp32c6/2de8f4/cmd/cal_rest"
+    std::string cal_vasistas_cmd_topic; // e.g. "esp32c6/2de8f4/cmd/cal_vasistas"
+    std::string latest_fw_topic;        // e.g. "esp32c6/firmware/latest"
 };
 
 NodeIdentity read_node_identity(std::string_view topic_prefix) {
@@ -104,9 +121,12 @@ NodeIdentity read_node_identity(std::string_view topic_prefix) {
     id.node_id             = std::string(prefix) + "_" + id.mac_suffix_lower;
     id.state_topic         = base + "/state";
     id.cmd_wildcard        = base + "/cmd/#";
-    id.ota_cmd_topic       = base + "/cmd/ota";
-    id.shock_ths_cmd_topic = base + "/cmd/shock_ths";
-    id.latest_fw_topic     = std::string(prefix) + "/firmware/latest";
+    id.ota_cmd_topic          = base + "/cmd/ota";
+    id.shock_ths_cmd_topic    = base + "/cmd/shock_ths";
+    id.tilt_ths_cmd_topic     = base + "/cmd/tilt_ths";
+    id.cal_rest_cmd_topic     = base + "/cmd/cal_rest";
+    id.cal_vasistas_cmd_topic = base + "/cmd/cal_vasistas";
+    id.latest_fw_topic        = std::string(prefix) + "/firmware/latest";
     return id;
 }
 
@@ -114,7 +134,25 @@ float round_to(float v, float factor) {
     return std::round(v * factor) / factor;
 }
 
-void enter_deep_sleep(uint32_t sleep_sec, bool enable_door, bool enable_shock) {
+sensors::EnabledSensors make_sensor_cfg(const node_config::Config &cfg, bool read_temp_hum) {
+    return sensors::EnabledSensors{
+        read_temp_hum,
+        cfg.enable_lux,
+        cfg.enable_door,
+        cfg.enable_shock,
+        cfg.shock_ths_mg,
+        cfg.enable_tilt,
+        cfg.tilt_ths_deg,
+        cfg.enable_6d,
+        cfg.sixd_ths_idx,
+        cfg.has_pose_ref,
+        cfg.ref_gx_mg,
+        cfg.ref_gy_mg,
+        cfg.ref_gz_mg,
+    };
+}
+
+void enter_deep_sleep(uint32_t sleep_sec, bool enable_door, bool enable_acc_int) {
     // Ensure wakeup pins are configured as inputs with zero internal pulls before reading levels.
     configure_wakeup_inputs();
 
@@ -133,9 +171,9 @@ void enter_deep_sleep(uint32_t sleep_sec, bool enable_door, bool enable_shock) {
             hall_is_low ? ESP_EXT1_WAKEUP_ANY_HIGH : ESP_EXT1_WAKEUP_ANY_LOW);
     }
 
-    // Arm ACC_INT (GPIO5) on HIGH: with LIR=0 (20 ms pulse), wait briefly for vibration bursts
-    // to settle, then ALWAYS arm EXT1 so shock wakeup can never be left disabled.
-    if (enable_shock) {
+    // Arm ACC_INT (GPIO5) on HIGH for shock and/or 6D orientation wakeup: with LIR=0 (20 ms pulse),
+    // wait briefly for vibration bursts to settle, then ALWAYS arm EXT1 so wakeup is never disabled.
+    if (enable_acc_int) {
         for (int i = 0; i < 20 && gpio_get_level(board::kPinAccInt) != 0; ++i) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
@@ -158,10 +196,11 @@ bool check_btn_long_press() {
 }
 
 // Fetch all retained commands under <prefix>/<mac>/cmd/# in a single RTT (~2-3 ms).
-// Applies live config updates (e.g. shock_ths) immediately and returns any pending OTA URL.
+// Applies live config updates (shock_ths, tilt_ths, cal_pose) immediately and returns any pending OTA URL.
 std::string process_retained_commands(mqtt_mini::Session &mqtt,
                                       const NodeIdentity &id,
                                       const node_config::Config &cfg,
+                                      sensors::Readings &readings,
                                       bool &cfg_updated) {
     cfg_updated = false;
     std::string ota_url;
@@ -196,11 +235,71 @@ std::string process_retained_commands(mqtt_mini::Session &mqtt,
                     node_config::Config updated = cfg;
                     updated.shock_ths_mg = clamped;
                     if (node_config::save(updated) == ESP_OK) {
-                        sensors::reconfigure_lis2dw12_shock(updated.enable_shock, updated.shock_ths_mg);
+                        sensors::reconfigure_lis2dw12(make_sensor_cfg(updated, false));
                         cfg_updated = true;
                     }
                 }
             }
+        } else if (msg.topic == id.tilt_ths_cmd_topic && !msg.payload.empty()) {
+            char *end = nullptr;
+            const long raw = std::strtol(msg.payload.c_str(), &end, 10);
+            if (end != msg.payload.c_str() && raw > 0) {
+                const uint8_t clamped = static_cast<uint8_t>(std::clamp<long>(raw, 3L, 45L));
+                if (clamped != cfg.tilt_ths_deg) {
+                    node_config::Config updated = cfg;
+                    updated.tilt_ths_deg = clamped;
+                    if (node_config::save(updated) == ESP_OK) {
+                        if (readings.tilt_deg.has_value()) {
+                            readings.tilt_active = (*readings.tilt_deg >= static_cast<float>(clamped));
+                        }
+                        cfg_updated = true;
+                    }
+                }
+            }
+        } else if (msg.topic == id.cal_rest_cmd_topic && msg.payload == "rest") {
+            const auto avg = sensors::sample_averaged_gravity(make_sensor_cfg(cfg, false), 5000);
+            if (avg.valid) {
+                node_config::Config updated = cfg;
+                updated.has_pose_ref = true;
+                updated.ref_gx_mg = avg.gx_mg;
+                updated.ref_gy_mg = avg.gy_mg;
+                updated.ref_gz_mg = avg.gz_mg;
+                if (node_config::save(updated) == ESP_OK) {
+                    readings.gx_mg = avg.gx_mg;
+                    readings.gy_mg = avg.gy_mg;
+                    readings.gz_mg = avg.gz_mg;
+                    readings.has_accel = true;
+                    readings.tilt_deg = 0.0f;
+                    readings.tilt_active = false;
+                    cfg_updated = true;
+                }
+            }
+            // Consume retained calibration press so it only runs once.
+            mqtt.publish(id.cal_rest_cmd_topic, "none", mqtt_mini::Qos::AtLeastOnce, true);
+        } else if (msg.topic == id.cal_vasistas_cmd_topic && msg.payload == "vasistas") {
+            const auto avg = sensors::sample_averaged_gravity(make_sensor_cfg(cfg, false), 5000);
+            if (avg.valid) {
+                const int16_t rx_mg = cfg.has_pose_ref ? cfg.ref_gx_mg : static_cast<int16_t>(0);
+                const int16_t ry_mg = cfg.has_pose_ref ? cfg.ref_gy_mg : static_cast<int16_t>(0);
+                const int16_t rz_mg = cfg.has_pose_ref ? cfg.ref_gz_mg : static_cast<int16_t>(1000);
+                const float deg = sensors::compute_tilt_deg(avg.gx_mg, avg.gy_mg, avg.gz_mg, rx_mg, ry_mg, rz_mg);
+                // Place threshold halfway between calibrated rest (0 deg) and vasistas open angle.
+                const int half_deg = static_cast<int>(std::round(deg * 0.5f));
+                const uint8_t new_ths = static_cast<uint8_t>(std::clamp(half_deg, 3, 45));
+                node_config::Config updated = cfg;
+                updated.tilt_ths_deg = new_ths;
+                if (node_config::save(updated) == ESP_OK) {
+                    readings.gx_mg = avg.gx_mg;
+                    readings.gy_mg = avg.gy_mg;
+                    readings.gz_mg = avg.gz_mg;
+                    readings.has_accel = true;
+                    readings.tilt_deg = deg;
+                    readings.tilt_active = (deg >= static_cast<float>(new_ths));
+                    cfg_updated = true;
+                }
+            }
+            // Consume retained calibration press so it only runs once.
+            mqtt.publish(id.cal_vasistas_cmd_topic, "none", mqtt_mini::Qos::AtLeastOnce, true);
         }
     }
 
@@ -222,11 +321,26 @@ std::string build_telemetry_json(const sensors::Readings &r,
     if (r.hum_pct) doc["hum"]  = round_to(*r.hum_pct, 100.0f); else doc["hum"]  = nullptr;
     if (r.lux)     doc["lux"]  = round_to(*r.lux, 10.0f);      else doc["lux"]  = nullptr;
 
+    const bool hall_open = !r.hall_active;
+    const bool door_open = cfg.enable_tilt
+                               ? (cfg.vasistas_opens_door ? (hall_open || r.tilt_active)
+                                                          : (hall_open && !r.tilt_active))
+                               : hall_open;
+
     doc["vbat"]        = round_to(r.vbat_v, 1000.0f);
     doc["bat_pct"]     = bat_pct;
     doc["hall"]        = r.hall_active;
+    doc["door_open"]   = door_open;
     doc["shock"]       = r.shock_detected;
     doc["shock_ths"]   = cfg.shock_ths_mg;
+    if (cfg.enable_tilt) {
+        if (r.tilt_deg) doc["tilt_deg"] = round_to(*r.tilt_deg, 10.0f); else doc["tilt_deg"] = nullptr;
+        doc["tilt"]      = r.tilt_active;
+        doc["tilt_ths"]  = cfg.tilt_ths_deg;
+    }
+    if (cfg.enable_6d && !r.pose_6d.empty()) {
+        doc["pose_6d"] = r.pose_6d;
+    }
     doc["adaptive"]    = cfg.adaptive_enabled;
     doc["max_int"]     = cfg.max_interval_sec;
     doc["t_std"]       = round_to(adapt.temp_std, 1000.0f);
@@ -257,9 +371,10 @@ extern "C" void app_main(void) {
 
     std::string_view wake_reason = "cold";
     bool woke_by_btn = false;
-    bool woke_by_shock = false;
+    bool woke_by_acc = false;
     bool enter_portal = false;
     const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    const bool acc_int_enabled = cfg.configured && (cfg.enable_shock || cfg.enable_6d);
 
     if (cause == ESP_SLEEP_WAKEUP_EXT1) {
         const uint64_t ext1_mask = esp_sleep_get_ext1_wakeup_status();
@@ -276,7 +391,7 @@ extern "C" void app_main(void) {
                                                 : kUnconfiguredSleepSec;
                 enter_deep_sleep(fallback_s,
                                  cfg.configured && cfg.enable_door,
-                                 cfg.configured && cfg.enable_shock);
+                                 acc_int_enabled);
             }
             if (check_btn_long_press()) {
                 enter_portal = true;
@@ -286,8 +401,8 @@ extern "C" void app_main(void) {
                 wifi_fast::reset_backoff();
             }
         } else if ((ext1_mask & (1ULL << board::kPinAccInt)) != 0) {
-            wake_reason = "shock";
-            woke_by_shock = true;
+            wake_reason = (cfg.enable_6d && !cfg.enable_shock) ? "pose_6d" : "shock";
+            woke_by_acc = true;
         } else if ((ext1_mask & (1ULL << board::kPinHall)) != 0) {
             wake_reason = "hall";
         } else {
@@ -314,7 +429,7 @@ extern "C" void app_main(void) {
                                         : kUnconfiguredSleepSec;
         enter_deep_sleep(fallback_s,
                          cfg.configured && cfg.enable_door,
-                         cfg.configured && cfg.enable_shock);
+                         acc_int_enabled);
     }
 
     // Fast silent wake path: on timer wakes with adaptive sampling enabled, read SHT4x only (~10 ms)
@@ -342,7 +457,7 @@ extern "C" void app_main(void) {
                         static_cast<unsigned long>(adapt_dec.silent_wakes),
                         static_cast<long long>(silent_ms));
             std::fflush(stdout);
-            enter_deep_sleep(adapt_dec.next_sleep_sec, cfg.enable_door, cfg.enable_shock);
+            enter_deep_sleep(adapt_dec.next_sleep_sec, cfg.enable_door, acc_int_enabled);
         }
         used_pre_sht = true;
         wake_reason = adapt_dec.reason; // "temp", "hum", or "heartbeat"
@@ -353,6 +468,7 @@ extern "C" void app_main(void) {
     if (is_cold_boot) {
         s_has_last_run = false;
         s_last_run_ms = 0;
+        s_last_pose_6d = 0;
         adaptive_sampler::reset();
 
         // Immediate triple blink on cold boot to confirm power-on before Wi-Fi starts.
@@ -377,13 +493,7 @@ extern "C" void app_main(void) {
     {
         // RAII: sample unloaded battery BEFORE Wi-Fi, trigger enabled I2C sensors in parallel with Wi-Fi;
         // skip SHT4x if already sampled in the pre-check above.
-        const sensors::EnabledSensors enabled{
-            cfg.enable_temp_hum && !used_pre_sht,
-            cfg.enable_lux,
-            cfg.enable_door,
-            cfg.enable_shock,
-            cfg.shock_ths_mg,
-        };
+        const sensors::EnabledSensors enabled = make_sensor_cfg(cfg, cfg.enable_temp_hum && !used_pre_sht);
         sensors::SensorSession sensor_session(is_cold_boot, enabled);
 
         wifi_err = wifi_fast::connect(cfg.wifi_ssid, cfg.wifi_pass,
@@ -404,8 +514,20 @@ extern "C" void app_main(void) {
     if (woke_by_btn) {
         readings.btn_pressed = true;
     }
-    if (woke_by_shock) {
-        readings.shock_detected = true;
+    const uint8_t cur_pose_6d = cfg.enable_6d ? encode_pose_6d(readings.pose_6d) : 0U;
+    const bool pose_6d_changed =
+        cfg.enable_6d && cur_pose_6d != 0U && s_last_pose_6d != 0U && (cur_pose_6d != s_last_pose_6d);
+    if (cur_pose_6d != 0U) {
+        s_last_pose_6d = cur_pose_6d;
+    }
+    if (woke_by_acc) {
+        if (cfg.enable_6d && (!cfg.enable_shock || readings.sixd_triggered || pose_6d_changed)) {
+            wake_reason = "pose_6d";
+            readings.shock_detected = false;
+        } else if (cfg.enable_shock) {
+            readings.shock_detected = true;
+            wake_reason = "shock";
+        }
     }
 
     const uint8_t bat_pct = sensors::battery_voltage_to_pct(readings.vbat_v, cfg.battery_type);
@@ -443,12 +565,15 @@ extern "C" void app_main(void) {
                                                 : cfg.max_interval_sec;
                     const uint32_t expire_after_sec = hb_sec * 2U + 120U;
                     const ha_discovery::EnabledFlags flags{
-                        cfg.enable_temp_hum, cfg.enable_lux, cfg.enable_door, cfg.enable_shock, cfg.adaptive_enabled};
+                        cfg.enable_temp_hum, cfg.enable_lux, cfg.enable_door,
+                        cfg.enable_shock, cfg.enable_tilt, cfg.enable_6d, cfg.adaptive_enabled};
                     if (ha_discovery::publish_all(mqtt, id.node_id, id.mac_suffix_upper,
                                                   cfg.friendly_name, ota_pull::running_version(),
                                                   flags, expire_after_sec,
                                                   id.state_topic, id.ota_cmd_topic,
-                                                  id.shock_ths_cmd_topic, id.latest_fw_topic)) {
+                                                  id.shock_ths_cmd_topic, id.tilt_ths_cmd_topic,
+                                                  id.cal_rest_cmd_topic, id.cal_vasistas_cmd_topic,
+                                                  id.latest_fw_topic)) {
                         wifi_fast::mark_discovery_sent();
                     }
                 }
@@ -456,7 +581,7 @@ extern "C" void app_main(void) {
                                       mqtt_mini::Qos::AtLeastOnce, true) == ESP_OK);
                 if (tx_ok) {
                     bool cfg_updated = false;
-                    pending_ota_url = process_retained_commands(mqtt, id, cfg, cfg_updated);
+                    pending_ota_url = process_retained_commands(mqtt, id, cfg, readings, cfg_updated);
                     if (cfg_updated) {
                         // Republish state so HA immediately reflects the newly applied config.
                         payload = build_telemetry_json(readings, bat_pct, cfg, adapt_dec, compute_planned_sleep(),
@@ -564,5 +689,5 @@ extern "C" void app_main(void) {
     s_last_run_ms = static_cast<uint32_t>((esp_timer_get_time() - t_app_start) / 1000);
     s_has_last_run = true;
 
-    enter_deep_sleep(sleep_sec, cfg.enable_door, cfg.enable_shock);
+    enter_deep_sleep(sleep_sec, cfg.enable_door, cfg.enable_shock || cfg.enable_6d);
 }
